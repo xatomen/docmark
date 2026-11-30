@@ -46,6 +46,7 @@ import {
 } from "@/lib/storage/documents";
 import { createDocumentModel } from "@/lib/document-model";
 import type { ExportDiagnostic } from "@/lib/pdf/adapter";
+import { getNativePdfUserFacingMessage } from "@/lib/pdf/export-errors";
 import { normalizePdfFilename } from "@/lib/pdf/filename";
 
 const initialMarkdown = `# Welcome to Docmark
@@ -875,7 +876,7 @@ export function EditorWorkspace() {
       setNativePdfDiagnostics(diagnostics);
       setNativePdfMessage(diagnostics.length ? "PDF downloaded with export warnings." : "Native PDF downloaded.");
     } catch (error) {
-      setNativePdfMessage(error instanceof Error ? `Native PDF export failed: ${error.message}` : "Native PDF export failed.");
+      setNativePdfMessage(`Native PDF export failed. ${getNativePdfUserFacingMessage(error)}`);
     } finally {
       nativePdfBusyRef.current = false;
       setNativePdfBusy(false);

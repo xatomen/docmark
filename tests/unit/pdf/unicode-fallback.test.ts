@@ -347,10 +347,13 @@ describe("deterministic coverage fallback and PDF text runs", () => {
     expect(paragraph.text).toContainEqual(expect.objectContaining({ text: "₽", font: "DocmarkSignatureSans", bold: true, link: "https://example.test/cafe%CC%81" }));
     expect(paragraph.text).toContainEqual(expect.objectContaining({ text: "Price ", font: "LiberationSans", bold: true, link: "https://example.test/cafe%CC%81" }));
     expect(paragraph.text.some(({ text }) => String(text).includes("cafe\u0301"))).toBe(true);
-    const code = definition.content.find((block) => "preserveLeadingSpaces" in block) as { text: Record<string, unknown>[]; preserveLeadingSpaces: boolean };
-    expect(code.preserveLeadingSpaces).toBe(true);
-    expect(code.text.map(({ text }) => text).join("")).toBe("    code café");
-    expect(code.text.every(({ font }) => ["LiberationMono", "DocmarkSignatureSans"].includes(String(font)))).toBe(true);
+    const code = definition.content.find((block) => "table" in block) as {
+      table: { body: [[{ text: Record<string, unknown>[]; preserveLeadingSpaces: boolean }]] };
+    };
+    const codeCell = code.table.body[0][0];
+    expect(codeCell.preserveLeadingSpaces).toBe(true);
+    expect(codeCell.text.map(({ text }) => text).join("")).toBe("    code café");
+    expect(codeCell.text.every(({ font }) => ["LiberationMono", "DocmarkSignatureSans"].includes(String(font)))).toBe(true);
   });
 
   it("reports unavailable glyphs from actual semantic Markdown without changing the model", () => {

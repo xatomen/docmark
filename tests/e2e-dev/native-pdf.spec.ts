@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { expect, test } from "@playwright/test";
-import { closeDocumentSettings, markdownEditor, renameActiveDocument, selectSettingOption } from "../e2e/support";
+import { closeDocumentSettings, fillSetting, markdownEditor, renameActiveDocument, selectSettingOption, setSwitch } from "../e2e/support";
 
 test("DEV native PDF downloads a parseable document snapshot with current settings and local assets", async ({ page }) => {
   await page.goto("/editor");
@@ -76,7 +76,8 @@ test("native PDF loading prevents duplicate activation and recovers from font er
   await page.route(failedFontPath, (route) => route.fulfill({ status: 503, body: "test font failure" }));
   const failedDownload = page.waitForEvent("download", { timeout: 500 }).then(() => true, () => false);
   await native.click();
-  await expect(page.getByText(/Native PDF export failed:/)).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "Native PDF export failed." }))
+    .toContainText("A required local PDF font could not be loaded or verified");
   await expect(native).toBeEnabled();
   expect(await failedDownload).toBe(false);
   expect(downloadCount).toBe(1);
@@ -86,6 +87,62 @@ test("native PDF loading prevents duplicate activation and recovers from font er
   await recoveredDownload;
   await expect(page.getByText("PDF downloaded with export warnings.")).toBeVisible();
   expect(downloadCount).toBe(2);
+});
+
+test("cover and decoration overflow show actionable feedback, recover, and leave print available", async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.goto("/editor");
+  await markdownEditor(page).fill("# Layout recovery body\n\nThe document remains available after a native export layout error.");
+  await setSwitch(page, "Enable cover page", true);
+  await fillSetting(page, "Cover title", "W".repeat(600));
+  await closeDocumentSettings(page);
+  let downloads = 0;
+  page.on("download", () => { downloads += 1; });
+
+  const native = page.getByRole("button", { name: "Native PDF (Experimental)" });
+  await native.click();
+  const status = page.getByRole("status").filter({ hasText: "Native PDF export failed." });
+  await expect(status).toContainText("The cover text cannot fit safely on one page");
+  await expect(native).toBeEnabled();
+  expect(downloads).toBe(0);
+
+  await fillSetting(page, "Cover title", "Recovered cover");
+  await closeDocumentSettings(page);
+  const coverDownload = page.waitForEvent("download");
+  await native.click();
+  const coverPdfDownload = await coverDownload;
+  const coverBytes = new Uint8Array(await readFile((await coverPdfDownload.path())!));
+  const coverPdf = await getDocument({ data: coverBytes, useSystemFonts: true }).promise;
+  const coverText = (await coverPdf.getPage(1).then((pdfPage) => pdfPage.getTextContent())).items
+    .filter((item) => "str" in item).map((item) => item.str).join(" ");
+  expect(coverText).toContain("Recovered cover");
+
+  await setSwitch(page, "Show header", true);
+  await fillSetting(page, "Header text", "Too long header ".repeat(80));
+  await closeDocumentSettings(page);
+  const overflowDownload = page.waitForEvent("download", { timeout: 500 }).then(() => true, () => false);
+  await native.click();
+  await expect(page.getByRole("status").filter({ hasText: "Native PDF export failed." }))
+    .toContainText("The header or footer text does not fit its safe area");
+  expect(await overflowDownload).toBe(false);
+  expect(downloads).toBe(1);
+  await expect(native).toBeEnabled();
+
+  await fillSetting(page, "Header text", "Short header");
+  await closeDocumentSettings(page);
+  const recoveredDownload = page.waitForEvent("download");
+  await native.click();
+  await recoveredDownload;
+  await expect(page.getByText(/PDF downloaded/)).toBeVisible();
+  expect(downloads).toBe(2);
+
+  await page.evaluate(() => {
+    (window as Window & { __printAfterNativeFailure?: boolean }).print = () => {
+      (window as Window & { __printAfterNativeFailure?: boolean }).__printAfterNativeFailure = true;
+    };
+  });
+  await page.getByRole("button", { name: "Export PDF" }).click();
+  await expect.poll(() => page.evaluate(() => (window as Window & { __printAfterNativeFailure?: boolean }).__printAfterNativeFailure)).toBe(true);
 });
 
 test("an in-flight export uses its captured Markdown, filename and page settings", async ({ page }) => {
@@ -177,7 +234,10 @@ test("DEV native PDF rejects a stale HTTP 200 font, retries without reload, and 
   await markdownEditor(page).fill("Font integrity retry.");
   const native = page.getByRole("button", { name: "Native PDF (Experimental)" });
   await native.click();
-  await expect(page.getByText(/Native PDF export failed:.*integrity check failed/)).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "Native PDF export failed." }))
+    .toContainText("A required local PDF font could not be loaded or verified");
+  await expect(page.getByRole("status").filter({ hasText: "Native PDF export failed." }))
+    .not.toContainText("integrity check failed");
   expect(downloadCount).toBe(0);
   expect(fontRequestCount).toBe(1);
 
