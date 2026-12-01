@@ -28,12 +28,10 @@ export function applySafeAsciiTokenWrapping(
     if (typeof run.text !== "string" || !run.text) return [input];
     const parts = run.text.match(/\s+|[^\s]+/gu) ?? [run.text];
     const fontSizePt = typeof run.fontSize === "number" ? run.fontSize : defaultFontSizePt;
-    const breakable = parts.filter((part) => /^[\x21-\x7e]+$/u.test(part)
-      // pdfmake already has legal break opportunities after literal hyphens;
-      // break-all would split short semantic segments such as cover markers.
-      && !part.includes("-")
-      && estimateAsciiTextWidthPt(part, fontSizePt) > availableWidthPt);
-    if (breakable.length === 0) return [input];
+    const breakable = parts.some((part) => /^[\x21-\x7e]+$/u.test(part)
+      && part.split(/(-+)/u).some((segment) => segment && !/^-+$/u.test(segment)
+        && estimateAsciiTextWidthPt(segment, fontSizePt) > availableWidthPt));
+    if (!breakable) return [input];
     const output: object[] = [];
     let ordinaryText = "";
     const flushOrdinary = () => {
@@ -41,11 +39,17 @@ export function applySafeAsciiTokenWrapping(
       ordinaryText = "";
     };
     for (const part of parts) {
-      const eligible = /^[\x21-\x7e]+$/u.test(part);
-      if (eligible && !part.includes("-") && estimateAsciiTextWidthPt(part, fontSizePt) > availableWidthPt) {
-        flushOrdinary();
-        output.push({ ...run, text: part, wordBreak: "break-all" });
-      } else ordinaryText += part;
+      if (!/^[\x21-\x7e]+$/u.test(part)) {
+        ordinaryText += part;
+        continue;
+      }
+      for (const segment of part.split(/(-+)/u)) {
+        if (!segment) continue;
+        if (!/^-+$/u.test(segment) && estimateAsciiTextWidthPt(segment, fontSizePt) > availableWidthPt) {
+          flushOrdinary();
+          output.push({ ...run, text: segment, wordBreak: "break-all" });
+        } else ordinaryText += segment;
+      }
     }
     flushOrdinary();
     return output;

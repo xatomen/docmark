@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { getDocument, OPS } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { expect, test, type Page } from "@playwright/test";
-import { closeDocumentSettings, fillSetting, markdownEditor, selectSettingOption, setSwitch } from "../e2e/support";
+import { closeDocumentSettings, fillSetting, markdownEditor, openDocumentSettings, selectSettingOption, setSwitch } from "../e2e/support";
 
 const outputDirectory = "artifacts/m7.4/pr-review";
 
@@ -75,23 +75,70 @@ test("nested quote/list vectors render within the page content and retain aligne
 });
 
 test("seven-column tables reject unsafe margins then recover with mixed ASCII and Unicode text", async ({ page }) => {
+  test.setTimeout(90_000);
+  const tableMarkdown =
+    "| A | B | C | D | E | F | G |\n|---|---|---|---|---|---|---|\n| alpha | beta | gamma | delta | epsilon | zeta | eta |\n| ascii | code | unicode | id | é café | value | end |";
   await page.goto("/editor");
-  await markdownEditor(page).fill(
-    "| A | B | C | D | E | F | G |\n|---|---|---|---|---|---|---|\n| alpha | beta | gamma | delta | epsilon | zeta | eta |\n| ID | Unicode | Code | D | E | F | G |\n| abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz | é café | value | d | e | f | g |\n\n```text\nlong_identifier_abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz é café\n```",
-  );
-  await fillSetting(page, "Right (mm)", "30");
-  await fillSetting(page, "Left (mm)", "30");
+  await selectSettingOption(page, "Page size", "a4");
+  await selectSettingOption(page, "Orientation", "portrait");
+  await openDocumentSettings(page, "Margins");
+  await page.getByLabel("Left (mm)").fill("95");
+  await expect(page.getByRole("status").filter({ hasText: "Saving" })).toHaveCount(0, { timeout: 15_000 });
+  await openDocumentSettings(page, "Margins");
+  const rightMargin = page.getByLabel("Right (mm)");
+  await rightMargin.evaluate((input, value) => {
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    nativeSetter?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }, "95");
+  await expect(rightMargin).toHaveValue("95");
+  await closeDocumentSettings(page);
   await setSwitch(page, "Show header", true);
   await fillSetting(page, "Header text", "HEADER_abcdefghijkl é café");
   await setSwitch(page, "Show footer", true);
   await fillSetting(page, "Footer text", "FOOTER_abcdefghijkl é café");
   await closeDocumentSettings(page);
+  await markdownEditor(page).fill(tableMarkdown);
+  await openDocumentSettings(page, "Margins");
+  await expect(page.getByLabel("Left (mm)")).toHaveValue("95");
+  await expect(page.getByLabel("Right (mm)")).toHaveValue("95");
+  await closeDocumentSettings(page);
+  let downloadCount = 0;
+  page.on("download", () => { downloadCount += 1; });
+  const native = page.getByRole("button", { name: "Native PDF (Experimental)" });
+  const unexpectedDownload = page.waitForEvent("download", { timeout: 1_000 }).then(() => true, () => false);
+  await native.click();
+  const failure = page.getByRole("status").filter({ hasText: "Native PDF export failed." });
+  await expect(failure).toContainText("Some document content cannot fit safely");
+  await expect(native).toBeEnabled();
+  expect(await unexpectedDownload).toBe(false);
+  expect(downloadCount).toBe(0);
+
+  await openDocumentSettings(page, "Margins");
+  await page.getByLabel("Left (mm)").fill("20");
+  await expect(page.getByRole("status").filter({ hasText: "Saving" })).toHaveCount(0, { timeout: 15_000 });
+  await openDocumentSettings(page, "Margins");
+  await expect(page.getByLabel("Left (mm)")).toHaveValue("20");
+  const recoveredRightMargin = page.getByLabel("Right (mm)");
+  await recoveredRightMargin.evaluate((input, value) => {
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    nativeSetter?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }, "20");
+  await expect(recoveredRightMargin).toHaveValue("20");
+  await closeDocumentSettings(page);
   const { pages } = await exportPdf(page, "wide-table-mixed-code.pdf");
   const text = pages.map(({ text: content }) => content).join("\n");
-  expect(text).toContain("abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz");
+  expect(text).toContain("ascii");
   expect(text.normalize("NFC")).toContain("é café");
   expect(text).toContain("HEADER_");
   expect(text).toContain("FOOTER_");
+  expect(downloadCount).toBe(1);
+  expect(pages[0].vectorBounds.length).toBeGreaterThan(0);
+  expect(pages.every(({ vectorBounds, width }) => vectorBounds.every(({ left, right }) =>
+    left >= 20 * 72 / 25.4 - 1 && right <= width - 20 * 72 / 25.4 + 1,
+  ))).toBe(true);
+  expect(pages.every(({ text: pageText }) => ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "ascii", "code", "unicode", "id", "value", "end"].every((cell) => pageText.includes(cell)))).toBe(true);
   expect(pages.every(({ boxes, width, height }) => boxes.every(({ x, y, width: boxWidth, height: boxHeight }) =>
     x >= -1 && x + boxWidth <= width + 1 && y >= -boxHeight && y <= height + boxHeight,
   ))).toBe(true);

@@ -15,8 +15,29 @@ describe("native PDF safe text wrapping", () => {
 
   it("leaves hyphenated ASCII identifiers to pdfmake's legal hyphen break opportunities", () => {
     const identifier = "D4-COVER-ACADEMIC";
-    expect(applySafeAsciiTokenWrapping([{ text: identifier, fontSize: 53 }], 300, 53))
+    expect(applySafeAsciiTokenWrapping([{ text: identifier, fontSize: 53 }], 400, 53))
       .toEqual([{ text: identifier, fontSize: 53 }]);
+  });
+
+  it("breaks only an oversized ASCII segment inside a hyphenated token", () => {
+    const identifier = `${"W".repeat(200)}-END`;
+    const source = { text: identifier, bold: true };
+    const runs = applySafeAsciiTokenWrapping([source], 100, 11) as { text: string; wordBreak?: string }[];
+    expect(runs.map(({ text }) => text).join("")).toBe(identifier);
+    expect(runs.filter(({ wordBreak }) => wordBreak === "break-all").map(({ text }) => text))
+      .toEqual(["W".repeat(200)]);
+    expect(runs.at(-1)).toEqual({ text: "-END", bold: true });
+    expect(source).toEqual({ text: identifier, bold: true });
+  });
+
+  it("preserves legal hyphen breaks around an oversized middle segment", () => {
+    const identifier = `PREFIX-${"W".repeat(200)}-END`;
+    const runs = applySafeAsciiTokenWrapping([{ text: identifier }], 100, 11) as { text: string; wordBreak?: string }[];
+    expect(runs.map(({ text }) => text).join("")).toBe(identifier);
+    expect(runs.filter(({ wordBreak }) => wordBreak === "break-all").map(({ text }) => text))
+      .toEqual(["W".repeat(200)]);
+    expect(runs[0]).toEqual({ text: "PREFIX-" });
+    expect(runs.at(-1)).toEqual({ text: "-END" });
   });
 
   it("never applies break-all to decomposed Unicode graphemes", () => {

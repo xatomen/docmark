@@ -148,9 +148,9 @@ export function composePdfPageChrome(
     // font size. Leave a 30% guard over the requested line-height so measured
     // cover blocks cannot collide when the font's ascent/descent differs.
     const titleHeight = titleLines * titleSize * 1.12 * 1.3;
-    const subtitleHeight = subtitleLines * subtitleSize * 1.35;
+    const subtitleHeight = subtitleLines * subtitleSize * 1.35 * 1.3;
     const subtitleGap = subtitleText ? emToPoints(1.2, subtitleSize) : 0;
-    const metadataHeight = metadataLines * metadataSize * 1.55;
+    const metadataHeight = metadataLines * metadataSize * 1.55 * 1.3;
     const mainPadding = coverWidth * 0.08 * 2;
     const metadataBottomPadding = coverWidth * 0.02;
     const mainHeight = titleHeight + subtitleGap + subtitleHeight + (titleText || subtitleText ? mainPadding : 0);
@@ -183,7 +183,7 @@ export function composePdfPageChrome(
       coverContent.push(columnNode(coverX, metadataTop, coverWidth, "center", applySafeAsciiTokenWrapping(runs, coverWidth, metadataSize), {
         font: primaryFontFamily, fontSize: metadataSize, lineHeight: 1.55, color: tokens.coverMetadataColor,
       }));
-      metadataTop += lines * metadataSize * 1.55;
+      metadataTop += lines * metadataSize * 1.55 * 1.3;
       contentNodes += 1;
     }
     if (contentNodes === 0) {

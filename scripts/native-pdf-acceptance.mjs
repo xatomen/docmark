@@ -110,12 +110,29 @@ After the horizontal rule.`;
   const longTableRows = Array.from({ length: 72 }, (_, index) => `| ROW-${String(index + 1).padStart(3, "0")} | Repeated body content remains readable on every physical page | ${index + 1} |`).join("\n");
   const wideTable = `| A | B | C | D | E | F | G | H |\n|---|---|---|---|---|---|---|---|\n| ${Array.from({ length: 8 }, (_, i) => `C${i + 1}`).join(" | ")} |`;
   const longTableIdentifier = `IDENTIFIER_${"segment_".repeat(24)}END`;
+  const overlongHyphenatedSegment = `${"W".repeat(200)}-END`;
   const coverThemes = ["default", "technical", "academic", "minimal"].map((theme) => ({
     name: `page-chrome-cover-${theme}`,
     source: "# BODY-MARKER\n\nThe cover is a separate physical sheet.",
     options: { settings: { theme, cover: { enabled: true, title: "COVER-TITLE", subtitle: "COVER-SUBTITLE", author: "COVER-AUTHOR", organization: "COVER-ORG", date: "COVER-DATE" } } },
     expectedPages: [["COVER-TITLE", "COVER-SUBTITLE", "COVER-AUTHOR", "COVER-ORG", "COVER-DATE"], ["BODY-MARKER"]],
     coverGeometry: true,
+  }));
+  const coverLayoutFields = ["COVER-TTL", "COVER-SUB", "COVER-AUTH", "COVER-ORG", "COVER-DATE"];
+  const coverLayoutSettings = {
+    enabled: true,
+    title: "COVER-TTL ONE\nCOVER-TTL TWO",
+    subtitle: "COVER-SUB ONE\nCOVER-SUB TWO Niño acción ₽ 😀",
+    author: "COVER-AUTH ONE\nCOVER-AUTH TWO",
+    organization: "COVER-ORG ONE\nCOVER-ORG TWO",
+    date: "COVER-DATE ONE\nCOVER-DATE TWO",
+  };
+  const coverLayoutCases = ["Montserrat", "Georgia", "Arial"].map((fontFamily) => ({
+    name: `page-chrome-cover-layout-${fontFamily.toLowerCase().replace(/[^a-z]+/gu, "-")}`,
+    source: "Cover layout audit body.",
+    options: { settings: { typography: { fontFamily, fontSize: 16 }, cover: coverLayoutSettings } },
+    expected: ["COVER-TTL ONE", "COVER-TTL TWO", "COVER-SUB TWO", "COVER-AUTH TWO", "COVER-ORG TWO", "COVER-DATE TWO", "Cover layout audit body"],
+    coverLayoutAudit: { fields: coverLayoutFields, insetMm: 12, fontFamily },
   }));
   const decorationAlignments = ["left", "center", "right"].flatMap((alignment) => [
     { name: `page-chrome-header-${alignment}`, kind: "header", marker: `HEADER-${alignment.toUpperCase()}` },
@@ -129,6 +146,7 @@ After the horizontal rule.`;
   })));
   const pageChromeCases = [
     ...coverThemes,
+    ...coverLayoutCases,
     { name: "page-chrome-cover-only", source: "", options: { settings: { cover: { enabled: true, title: "ONLY-COVER" } } }, expectedPages: [["ONLY-COVER"]] },
     { name: "page-chrome-empty-cover", source: "", options: { settings: { cover: { enabled: true } } }, expectedPages: [[]], expectedOnlyFonts: [] },
     { name: "page-chrome-title-only-cover", source: "Body marker.", options: { settings: { cover: { enabled: true, title: "TITLE-ONLY" } } }, expectedPages: [["TITLE-ONLY"], ["Body marker"]] },
@@ -220,6 +238,27 @@ After the horizontal rule.`;
       expected: ["unbroken_identifier", "After long line"],
       expectedFontFamilies: ["LiberationMono", "LiberationSans"],
       verifyTextBounds: true,
+    },
+    {
+      name: "block-style-hyphenated-overlong-segment-contexts",
+      paper: "a4-landscape",
+      source: `Inline ${String.fromCharCode(96)}${overlongHyphenatedSegment}${String.fromCharCode(96)}.\n\n${markdownFence}text\n${overlongHyphenatedSegment}\n${markdownFence}\n\n| ID | Value |\n|---|---|\n| table | ${overlongHyphenatedSegment} |\n\n> Outer quote ${overlongHyphenatedSegment}\n>\n> > Nested quote ${overlongHyphenatedSegment}`,
+      options: { settings: {
+        pageSize: "a4", orientation: "landscape", typography: { fontSize: 9 },
+        margins: { top: 60, right: 20, bottom: 60, left: 20 },
+        header: { enabled: true, text: overlongHyphenatedSegment, alignment: "left" },
+        footer: { enabled: true, text: overlongHyphenatedSegment, alignment: "right" },
+      } },
+      expected: ["Inline", "Nested quote", "END"],
+      expectedNormalizedTextIncludes: overlongHyphenatedSegment,
+      expectedHyphenatedTokenOccurrences: { token: overlongHyphenatedSegment, minimum: 7 },
+      verifyTextBounds: true,
+    },
+    {
+      name: "page-chrome-cover-hyphenated-overlong-segment",
+      source: "Cover body marker.",
+      options: { settings: { typography: { fontSize: 9 }, cover: { enabled: true, title: overlongHyphenatedSegment } } },
+      expectedError: "Cover content is too long to fit safely",
     },
     { name: "block-style-code-empty", source: "```text\n```\n\nFollowing empty code block.", expected: ["Following empty code block"], expectedOnlyFonts: ["LiberationSans"] },
     {
@@ -509,12 +548,39 @@ After the horizontal rule.`;
       assert.ok(title && author, `${item.name}: cover title and metadata coordinates must be measurable`);
       const centerX = title.transform[4] + title.width / 2;
       assert.ok(Math.abs(centerX - pageViews[0][2] / 2) < 4, `${item.name}: title must be centered on the physical page`);
-      assert.ok(author.transform[5] < 120, `${item.name}: metadata remains in the lower cover region`);
+      assert.ok(author.transform[5] < 180, `${item.name}: metadata remains in the lower cover region`);
       measurements.coverCoordinatesPt = {
         title: { x: title.transform[4], y: title.transform[5], width: title.width, centerX },
         author: { x: author.transform[4], y: author.transform[5], width: author.width },
         insetPt: 20 * 72 / 25.4,
       };
+    }
+    if (item.coverLayoutAudit) {
+      const geometry = item.coverLayoutAudit;
+      const coverPage = await pdf.getPage(1);
+      const coverContent = (await coverPage.getTextContent()).items.filter((entry) => "str" in entry && entry.str.trim());
+      const [pageLeft, pageBottom, pageRight, pageTop] = coverPage.view;
+      const insetPt = geometry.insetMm * 72 / 25.4;
+      const fields = geometry.fields.map((field) => {
+        const matching = coverContent.filter((entry) => entry.str.includes(field));
+        assert.ok(matching.length > 0, `${item.name}: ${field} is present on the cover`);
+        const bounds = {
+          left: Math.min(...matching.map((entry) => entry.transform[4])),
+          right: Math.max(...matching.map((entry) => entry.transform[4] + entry.width)),
+          bottom: Math.min(...matching.map((entry) => entry.transform[5])),
+          top: Math.max(...matching.map((entry) => entry.transform[5] + entry.height)),
+          lines: [...new Set(matching.map((entry) => Math.round(entry.transform[5] * 10) / 10))].sort((a, b) => b - a),
+        };
+        assert.ok(bounds.left >= pageLeft + insetPt - 1, `${item.name}: ${field} stays inside the left cover inset`);
+        assert.ok(bounds.right <= pageRight - insetPt + 1, `${item.name}: ${field} stays inside the right cover inset`);
+        assert.ok(bounds.bottom >= pageBottom + insetPt - 1, `${item.name}: ${field} stays inside the bottom cover inset`);
+        assert.ok(bounds.top <= pageTop - insetPt + 1, `${item.name}: ${field} stays inside the top cover inset`);
+        return { field, ...bounds };
+      });
+      for (let index = 1; index < fields.length; index += 1) {
+        assert.ok(fields[index - 1].bottom > fields[index].top, `${item.name}: ${fields[index - 1].field} and ${fields[index].field} do not overlap`);
+      }
+      measurements.coverLayoutGeometryPt = { fontFamily: geometry.fontFamily, insetPt, fields };
     }
     if (item.decorationGeometry) {
       const geometry = item.decorationGeometry;
@@ -554,6 +620,9 @@ After the horizontal rule.`;
     } else if (item.paper === "letter-portrait") {
       assert.ok(Math.abs(pageViews[0][2] - 612) < 2);
       assert.ok(Math.abs(pageViews[0][3] - 792) < 2);
+    } else if (item.paper === "a4-landscape") {
+      assert.ok(Math.abs(pageViews[0][2] - 841.89) < 2);
+      assert.ok(Math.abs(pageViews[0][3] - 595.28) < 2);
     } else {
       assert.ok(Math.abs(pageViews[0][2] - 595.28) < 2);
       assert.ok(Math.abs(pageViews[0][3] - 841.89) < 2);
@@ -729,6 +798,25 @@ After the horizontal rule.`;
     assert.equal(textFile.status, 0, `${item.name}: pdftotext failed: ${textFile.stderr}`);
     if (item.expectedNormalizedTextIncludes) {
       assert.ok(textFile.stdout.replace(/\s/g, "").includes(item.expectedNormalizedTextIncludes), `${item.name}: wrapped extraction must retain every identifier character`);
+    }
+    if (item.expectedHyphenatedTokenOccurrences) {
+      const { token, minimum } = item.expectedHyphenatedTokenOccurrences;
+      const exactOccurrences = textFile.stdout.replace(/\s/g, "").split(token).length - 1;
+      assert.ok(exactOccurrences >= minimum, `${item.name}: inline, code, table, nested quote, header and footer token copies remain extractable (found ${exactOccurrences})`);
+      measurements.hyphenatedTokenOccurrences = { tokenLength: token.length, exactOccurrences, minimum };
+    }
+    if (item.coverTextInsetMm) {
+      const page = await pdf.getPage(1);
+      const [left, bottom, right, top] = page.view;
+      const insetPt = item.coverTextInsetMm * 72 / 25.4;
+      const coverItems = (await page.getTextContent()).items.filter((entry) => "str" in entry && entry.str.trim());
+      for (const entry of coverItems) {
+        assert.ok(entry.transform[4] >= left + insetPt - 2, `${item.name}: cover text stays inside left inset`);
+        assert.ok(entry.transform[4] + entry.width <= right - insetPt + 2, `${item.name}: cover text stays inside right inset`);
+        assert.ok(entry.transform[5] >= bottom + insetPt - 2, `${item.name}: cover text stays inside bottom inset`);
+        assert.ok(entry.transform[5] + entry.height <= top - insetPt + 2, `${item.name}: cover text stays inside top inset`);
+      }
+      measurements.coverTextInsetPt = insetPt;
     }
     if (item.verifyTextBounds) {
       const maxRight = pageViews[0][2] - 56.7;

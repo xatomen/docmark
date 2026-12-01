@@ -105,6 +105,37 @@ describe("native PDF adapter", () => {
       .toBeCloseTo(expectedGap, 6);
   });
 
+  it("applies the cover line-height guard to multiline subtitle and consecutive metadata fields", () => {
+    const model = createDocumentModel("Body");
+    model.settings.typography.fontSize = 16;
+    model.settings.cover = {
+      enabled: true,
+      title: "Title line one\nTitle line two",
+      subtitle: "Subtitle line one\nSubtitle line two",
+      author: "Author line one\nAuthor line two",
+      organization: "Organization line one\nOrganization line two",
+      date: "Date line one\nDate line two",
+    };
+    const coverNodes = buildPdfDefinition(model).definition.content.slice(0, 5) as {
+      columns: { text: { text: string }[]; fontSize: number; absolutePosition: { y: number } }[];
+    }[];
+    const [title, subtitle, author, organization, date] = coverNodes.map((node) => node.columns[0]);
+    const titleLines = title.text.map(({ text }) => text).join("").split("\n").length;
+    const subtitleLines = subtitle.text.map(({ text }) => text).join("").split("\n").length;
+    const metadataLines = author.text.map(({ text }) => text).join("").split("\n").length;
+    const titleHeight = titleLines * title.fontSize * 1.12 * 1.3;
+    const subtitleGap = 1.2 * subtitle.fontSize;
+    const guardedSubtitleHeight = subtitleLines * subtitle.fontSize * 1.35 * 1.3;
+    const guardedMetadataLineHeight = author.fontSize * 1.55 * 1.3;
+
+    expect(subtitle.absolutePosition.y - title.absolutePosition.y).toBeCloseTo(titleHeight + subtitleGap, 6);
+    expect(author.absolutePosition.y - (subtitle.absolutePosition.y + guardedSubtitleHeight)).toBeGreaterThan(0);
+    expect(organization.absolutePosition.y - author.absolutePosition.y)
+      .toBeCloseTo(metadataLines * guardedMetadataLineHeight, 6);
+    expect(date.absolutePosition.y - organization.absolutePosition.y)
+      .toBeCloseTo(metadataLines * guardedMetadataLineHeight, 6);
+  });
+
   it("keeps an empty enabled cover as one page and suppresses an empty Markdown body", () => {
     const model = createDocumentModel("");
     model.settings.cover.enabled = true;
