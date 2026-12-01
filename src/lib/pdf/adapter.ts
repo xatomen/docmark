@@ -2,12 +2,13 @@ import type { Block, Inline, SemanticDocument } from "@/lib/document-model";
 import { DEFAULT_PDF_DOCUMENT_FAMILY, DEFAULT_PDF_MONOSPACE_FAMILY, PDF_FONT_REGISTRY } from "./fonts/registry";
 import { resolvePdfFont } from "./fonts/resolve-font";
 import { resolveTextToFontRuns } from "./fonts/resolve-text-runs";
-import { segmentGraphemes } from "./fonts/unicode";
 import type { FontResolutionPlan, PdfFontAsset, PdfFontVariant } from "./fonts/types";
 import type { PdfFontFamilyId } from "./fonts/registry";
 import { resolveDocumentStyle } from "./styles/resolve-document-style";
 import { composePdfPageChrome } from "./styles/compose-page-chrome";
 import { cssPixelsToPoints, remToPoints } from "./styles/units";
+import { NativePdfLayoutError } from "./export-errors";
+import { applySafeAsciiTokenWrapping, assertUnicodeTokensFit } from "./text-layout";
 
 export type ExportDiagnostic = {
   kind: "unsupported" | "unsafe" | "approximation" | "fidelity";
@@ -24,7 +25,7 @@ export type PdfDefinition = {
   footer?: (pageNumber: number, pageCount: number, pageSize: { width: number; height: number }) => object | null;
 };
 
-type BlockStyleContext = { color?: string; italics?: boolean; alignment?: "left" };
+type BlockStyleContext = { color?: string; italics?: boolean; alignment?: "left"; availableWidthPt: number };
 
 const URL_CONTROL_OR_SPACE = /[\u0000-\u0020\u007f\\]/;
 
@@ -141,9 +142,6 @@ export function buildPdfDefinition(document: SemanticDocument): {
     if ("children" in item) return inlineText(item.children);
     return "";
   }).join("");
-  const needsAnywhereWrap = (value: string) => value.split(/\s+/u).some((token) =>
-    /^[\x21-\x7e]+$/u.test(token) && segmentGraphemes(token).length > 48,
-  );
   const textRuns = (
     value: string,
     inherited: { bold?: boolean; italics?: boolean; decoration?: string | string[]; link?: string; fontSize?: number; color?: string; background?: string } = {},
@@ -190,6 +188,7 @@ export function buildPdfDefinition(document: SemanticDocument): {
   const inline = (
     items: Inline[],
     inherited: { bold?: boolean; italics?: boolean; decoration?: string | string[]; link?: string; fontSize?: number; color?: string; background?: string } = {},
+    availableWidthPt = documentStyle.page.contentWidthPt,
   ): object[] => {
     const result: object[] = [];
     for (const item of items) {
@@ -219,17 +218,17 @@ export function buildPdfDefinition(document: SemanticDocument): {
           decoration: inherited.decoration
             ? [...(Array.isArray(inherited.decoration) ? inherited.decoration : [inherited.decoration]), "underline"]
             : "underline",
-        } : inherited));
+        } : inherited, availableWidthPt));
       } else if ("children" in item) {
         appendRuns(result, inline(item.children, {
           ...inherited,
           ...(item.type === "strong" ? { bold: true } : {}),
           ...(item.type === "emphasis" ? { italics: true } : {}),
           ...(item.type === "delete" ? { decoration: "lineThrough" } : {}),
-        }));
+        }, availableWidthPt));
       }
     }
-    return result;
+    return applySafeAsciiTokenWrapping(result, availableWidthPt, inherited.fontSize ?? documentStyle.typography.baseFontSizePt);
   };
 
   const blockquoteLayout = {
@@ -265,11 +264,11 @@ export function buildPdfDefinition(document: SemanticDocument): {
   };
   const ruleWidthPt = cssPixelsToPoints(tokens.ruleBorderWidthPx);
 
-  const convert = (block: Block, context: BlockStyleContext = {}): object => {
+  const convert = (block: Block, context: BlockStyleContext = { availableWidthPt: documentStyle.page.contentWidthPt }): object => {
     switch (block.type) {
       case "paragraph":
         return {
-          text: inline(block.children, context),
+          text: inline(block.children, { color: context.color, italics: context.italics }, context.availableWidthPt),
           alignment: context.alignment ?? documentStyle.typography.alignment,
           color: context.color ?? tokens.bodyColor,
           ...(context.italics ? { italics: true } : {}),
@@ -285,7 +284,7 @@ export function buildPdfDefinition(document: SemanticDocument): {
           bold: heading.variant === "bold",
           color: heading.color,
           fontSize: heading.fontSizePt,
-        });
+        }, context.availableWidthPt);
         const headingBlock = {
           text: shapedText,
           fontSize: heading.fontSizePt,
@@ -299,14 +298,15 @@ export function buildPdfDefinition(document: SemanticDocument): {
         if (block.depth !== 2) return headingBlock;
 
         const lineHeight = ruleWidthPt;
+        const borderWidthPt = context.availableWidthPt;
         const borderLines = tokens.academicDoubleH2Border
           ? [
-            { type: "line", x1: 0, y1: ruleWidthPt / 2, x2: documentStyle.page.contentWidthPt, y2: ruleWidthPt / 2, lineWidth: ruleWidthPt / 2, lineColor: tokens.headingBorderColor },
-            { type: "line", x1: 0, y1: lineHeight + ruleWidthPt / 2, x2: documentStyle.page.contentWidthPt, y2: lineHeight + ruleWidthPt / 2, lineWidth: ruleWidthPt / 2, lineColor: tokens.headingBorderColor },
+            { type: "line", x1: 0, y1: ruleWidthPt / 2, x2: borderWidthPt, y2: ruleWidthPt / 2, lineWidth: ruleWidthPt / 2, lineColor: tokens.headingBorderColor },
+            { type: "line", x1: 0, y1: lineHeight + ruleWidthPt / 2, x2: borderWidthPt, y2: lineHeight + ruleWidthPt / 2, lineWidth: ruleWidthPt / 2, lineColor: tokens.headingBorderColor },
           ]
           : tokens.minimalH2BorderTransparent
-            ? [{ type: "rect", x: 0, y: 0, w: documentStyle.page.contentWidthPt, h: lineHeight, lineWidth: 0 }]
-            : [{ type: "line", x1: 0, y1: lineHeight, x2: documentStyle.page.contentWidthPt, y2: lineHeight, lineWidth: ruleWidthPt, lineColor: tokens.headingBorderColor }];
+            ? [{ type: "rect", x: 0, y: 0, w: borderWidthPt, h: lineHeight, lineWidth: 0 }]
+            : [{ type: "line", x1: 0, y1: lineHeight, x2: borderWidthPt, y2: lineHeight, lineWidth: ruleWidthPt, lineColor: tokens.headingBorderColor }];
         return {
           stack: [
             headingBlock,
@@ -318,10 +318,14 @@ export function buildPdfDefinition(document: SemanticDocument): {
         };
       }
       case "blockquote": {
+        const quoteContentWidthPt = Math.max(0, context.availableWidthPt
+          - remToPoints(tokens.blockquotePaddingInlineRem)
+          - cssPixelsToPoints(tokens.blockquoteBorderWidthPx));
         const quoteContext: BlockStyleContext = {
           color: tokens.blockquoteColor,
           italics: context.italics || tokens.blockquoteItalic,
           alignment: "left",
+          availableWidthPt: quoteContentWidthPt,
         };
         const children = block.children.map((child) => convert(child, quoteContext));
         const lastChild = children.at(-1) as { margin?: number[] } | undefined;
@@ -338,7 +342,12 @@ export function buildPdfDefinition(document: SemanticDocument): {
         // Text-only blocks already register their resolved runs explicitly;
         // code-only documents should not fetch a sans face just for defaultStyle.
         addFontUse(primaryFamily.family.id, "regular");
-        const listContext = { ...context, alignment: "left" as const };
+        const listContext = {
+          ...context,
+          alignment: "left" as const,
+          // Leave room for pdfmake's marker and nested list indentation.
+          availableWidthPt: Math.max(0, context.availableWidthPt - documentStyle.typography.baseFontSizePt * 2.5),
+        };
         return {
           [block.ordered ? "ol" : "ul"]: block.items.map((item, index) => {
             const children = item.children.map((child) => convert(child, listContext));
@@ -359,7 +368,24 @@ export function buildPdfDefinition(document: SemanticDocument): {
           margin: [0, 0, 0, remToPoints(tokens.listSpacingRem)],
         };
       }
-      case "table":
+      case "table": {
+        const columnCount = Math.max(1, block.align.length);
+        const tableBorderPt = cssPixelsToPoints(tokens.tableBorderWidthPx);
+        const cellHorizontalPaddingPt = documentStyle.table.cellPaddingPt[1] * 2;
+        const horizontalChromePt = columnCount * cellHorizontalPaddingPt + (columnCount + 1) * tableBorderPt;
+        const cellContentWidthPt = (context.availableWidthPt - horizontalChromePt) / columnCount;
+        if (cellContentWidthPt <= 0) {
+          throw new NativePdfLayoutError(`A ${columnCount}-column table has no safe text width after its padding and borders are applied.`);
+        }
+        for (const row of [block.header, ...block.rows]) {
+          for (const cell of row) {
+            assertUnicodeTokensFit(inlineText(cell), cellContentWidthPt, documentStyle.table.fontSizePt, "table cell");
+          }
+        }
+        const percentage = Math.floor((100 / columnCount) * 1_000_000) / 1_000_000;
+        const widths = Array.from({ length: columnCount }, (_, index) =>
+          `${index === columnCount - 1 ? Number((100 - percentage * (columnCount - 1)).toFixed(6)) : percentage}%`,
+        );
         return {
           fontSize: documentStyle.table.fontSizePt,
           color: context.color ?? tokens.bodyColor,
@@ -368,31 +394,39 @@ export function buildPdfDefinition(document: SemanticDocument): {
             headerRows: 1,
             keepWithHeaderRows: 1,
             dontBreakRows: false,
-            widths: block.align.map(() => block.align.length >= 7 ? "*" : "auto"),
+            widths,
             body: [block.header, ...block.rows].map((row, rowIndex) => row.map((cell, index) => ({
-              text: inline(cell, { ...context, ...(rowIndex === 0 ? { bold: true } : {}) }),
+              text: inline(cell, {
+                ...(context.color ? { color: context.color } : {}),
+                ...(context.italics ? { italics: true } : {}),
+                ...(rowIndex === 0 ? { bold: true } : {}),
+              }, cellContentWidthPt),
               alignment: block.align[index] ?? "left",
               verticalAlignment: "top",
-              ...(needsAnywhereWrap(inlineText(cell)) ? { wordBreak: "break-all" } : {}),
               ...(rowIndex === 0 ? { fillColor: tokens.tableHeaderBackground } : {}),
             }))),
           },
           layout: tableLayout,
           margin: [0, 0, 0, documentStyle.typography.paragraphSpacingPt],
         };
-      case "code":
+      }
+      case "code": {
         if (!block.value) addFontUse(DEFAULT_PDF_MONOSPACE_FAMILY, "regular");
+        const codeText = block.value.replace(/\t/g, "    ");
+        const codeContentWidthPt = context.availableWidthPt
+          - documentStyle.code.paddingPt * 2
+          - cssPixelsToPoints(tokens.codeBorderWidthPx) * 2;
+        assertUnicodeTokensFit(codeText, codeContentWidthPt, documentStyle.code.fontSizePt, "code block");
         return {
           table: {
             widths: ["*"],
             dontBreakRows: false,
             body: [[{
-              text: textRuns(block.value.replace(/\t/g, "    "), { fontSize: documentStyle.code.fontSizePt, color: context.color, italics: context.italics }, true),
+              text: applySafeAsciiTokenWrapping(textRuns(codeText, { fontSize: documentStyle.code.fontSizePt, color: context.color, italics: context.italics }, true), codeContentWidthPt, documentStyle.code.fontSizePt),
               font: DEFAULT_PDF_MONOSPACE_FAMILY,
               fontSize: documentStyle.code.fontSizePt,
               lineHeight: documentStyle.code.lineHeight,
               alignment: "left",
-              ...(needsAnywhereWrap(block.value) ? { wordBreak: "break-all" } : {}),
               preserveLeadingSpaces: true,
               preserveTrailingSpaces: true,
             }]],
@@ -400,6 +434,7 @@ export function buildPdfDefinition(document: SemanticDocument): {
           layout: codeLayout,
           margin: [0, 0, 0, documentStyle.typography.paragraphSpacingPt],
         };
+      }
       case "mermaid":
         warn("Mermaid shown as source text");
         return { text: textRuns(`Mermaid diagram (source):\n${block.value}`), margin: [8, 4, 8, 4] };
@@ -414,7 +449,7 @@ export function buildPdfDefinition(document: SemanticDocument): {
             type: "line",
             x1: 0,
             y1: ruleWidthPt,
-            x2: documentStyle.page.contentWidthPt,
+            x2: context.availableWidthPt,
             y2: ruleWidthPt,
             lineWidth: ruleWidthPt,
             lineColor: tokens.ruleColor,
@@ -425,9 +460,10 @@ export function buildPdfDefinition(document: SemanticDocument): {
   };
 
   if (settings.pageNumbers.enabled) warn("Page numbering is not generated by this export");
-  const content = document.blocks.map((block) => convert(block));
-  const pageChrome = composePdfPageChrome(settings, documentStyle, textRuns, primaryFamily.family.id);
+  const content = document.blocks.map((block) => convert(block, { availableWidthPt: documentStyle.page.contentWidthPt }));
   const hasMarkdownBlocks = document.blocks.length > 0;
+  const hasContentPages = !settings.cover.enabled || hasMarkdownBlocks;
+  const pageChrome = composePdfPageChrome(settings, documentStyle, textRuns, primaryFamily.family.id, hasContentPages);
   if (settings.cover.enabled) {
     if (hasMarkdownBlocks) {
       const lastCoverItem = pageChrome.coverContent.at(-1) as { pageBreak?: string } | undefined;

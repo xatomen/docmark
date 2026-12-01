@@ -91,11 +91,25 @@ describe("native PDF adapter", () => {
     expect(model).toEqual(source);
   });
 
+  it.each([9, 11, 14, 16] as const)("measures the cover subtitle gap as 1.2 em at a %i pt base size", (baseSize) => {
+    const model = createDocumentModel("# Body");
+    model.settings.typography.fontSize = baseSize;
+    model.settings.cover = { enabled: true, title: "Title", subtitle: "Subtitle", author: "", organization: "", date: "" };
+    const { content } = buildPdfDefinition(model).definition;
+    const title = content[0] as { columns: { fontSize: number; absolutePosition: { y: number } }[] };
+    const subtitle = content[1] as { columns: { fontSize: number; absolutePosition: { y: number } }[] };
+    const titleStyle = title.columns[0];
+    const subtitleStyle = subtitle.columns[0];
+    const expectedGap = 1.2 * subtitleStyle.fontSize;
+    expect(subtitleStyle.absolutePosition.y - titleStyle.absolutePosition.y - titleStyle.fontSize * 1.12 * 1.3)
+      .toBeCloseTo(expectedGap, 6);
+  });
+
   it("keeps an empty enabled cover as one page and suppresses an empty Markdown body", () => {
     const model = createDocumentModel("");
     model.settings.cover.enabled = true;
     const result = buildPdfDefinition(model);
-    expect(result.definition.content).toEqual([expect.objectContaining({ text: "", absolutePosition: expect.any(Object) })]);
+    expect(result.definition.content).toEqual([expect.objectContaining({ canvas: [], absolutePosition: expect.any(Object) })]);
     expect(result.fontPlan.assets).toEqual([]);
     expect(result.diagnostics).toEqual([]);
   });
@@ -230,7 +244,7 @@ describe("native PDF adapter", () => {
     expect(fencedCode.layout.vLineColor()).toBe(PDF_THEME_TOKENS.technical.codeBorderColor);
     expect(fencedCode.table.body[0][0].text[0]).toMatchObject({ text: "  const x = 1;\n\n  return x", font: "LiberationMono" });
     const table = result.definition.content[2] as { table: { widths: string[]; body: { alignment: string; fillColor?: string; verticalAlignment: string }[][] } };
-    expect(table.table.widths).toEqual(["auto", "auto"]);
+    expect(table.table.widths).toEqual(["50%", "50%"]);
     expect(table.table.body[0].map(({ fillColor }) => fillColor)).toEqual([PDF_THEME_TOKENS.technical.tableHeaderBackground, PDF_THEME_TOKENS.technical.tableHeaderBackground]);
     expect(table.table.body[1][0]).not.toHaveProperty("wordBreak");
     expect(table.table.body[1].map(({ alignment, verticalAlignment }) => [alignment, verticalAlignment])).toEqual([["left", "top"], ["right", "top"]]);
@@ -247,19 +261,72 @@ describe("native PDF adapter", () => {
     expect(sparseRule.definition.content[0]).toHaveProperty("canvas");
 
     const wide = buildPdfDefinition(createDocumentModel("| A | B | C | D | E | F | G |\n|---|---|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 | 6 | 7 |"));
-    expect((wide.definition.content[0] as { table: { widths: string[] } }).table.widths).toEqual(Array(7).fill("*"));
+    expect((wide.definition.content[0] as { table: { widths: string[] } }).table.widths).toEqual([
+      ...Array(6).fill("14.285714%"), "14.285716%",
+    ]);
   });
 
-  it("allows long ASCII identifiers to wrap without splitting long Unicode grapheme sequences", () => {
+  it("wraps long ASCII tokens per run and rejects unbreakable Unicode that cannot fit a table cell", () => {
     const asciiIdentifier = "identifier_".repeat(8);
-    const unicodeClusterText = `${"e\u0301".repeat(30)}-suffix`;
+    const unicodeClusterText = `${"e\u0301".repeat(3)}-suffix`;
     const model = createDocumentModel(`| ASCII | Unicode |\n|---|---|\n| ${asciiIdentifier} | ${unicodeClusterText} |`);
     const table = buildPdfDefinition(model).definition.content[0] as {
-      table: { body: { wordBreak?: string }[][] };
+      table: { body: { text: { text: string; wordBreak?: string }[] }[][] };
     };
 
-    expect(table.table.body[1][0].wordBreak).toBe("break-all");
-    expect(table.table.body[1][1]).not.toHaveProperty("wordBreak");
+    expect(table.table.body[1][0].text.some(({ wordBreak }) => wordBreak === "break-all")).toBe(true);
+    expect(table.table.body[1][1].text.map(({ text }) => text).join("")).toBe(unicodeClusterText);
+    expect(table.table.body[1][1].text.some(({ wordBreak }) => wordBreak === "break-all")).toBe(false);
+    const tooLong = createDocumentModel(`| Unicode |\n|---|\n| ${"e\u0301".repeat(60)} |`);
+    expect(() => buildPdfDefinition(tooLong)).toThrow(/unbreakable Unicode token wider/);
+  });
+
+  it("sizes nested heading borders, rules and table percentages against their parent content width", () => {
+    const model = createDocumentModel("> Outer quote\n>\n> > ## Nested heading\n> >\n> > ---\n> >\n> > | A | B | C | D | E | F | G |\n> > |---|---|---|---|---|---|---|\n> > | a | b | c | d | e | f | g |\n\n- List\n\n  ## Nested list heading\n\n  ---");
+    const result = buildPdfDefinition(model);
+    const allNodes: { stack?: object[]; table?: { widths: string[]; body?: object[][] }; canvas?: { x2?: number }[] }[] = [];
+    const visit = (value: unknown) => {
+      if (Array.isArray(value)) return value.forEach(visit);
+      if (!value || typeof value !== "object") return;
+      allNodes.push(value as typeof allNodes[number]);
+      Object.values(value).forEach(visit);
+    };
+    visit(result.definition.content);
+    const vectorWidths = allNodes.flatMap(({ canvas }) => canvas?.map(({ x2 }) => x2 ?? 0) ?? []);
+    const nestedTable = allNodes.find((item) => item.table?.widths.length === 7)?.table?.widths;
+    expect(vectorWidths.length).toBeGreaterThanOrEqual(4);
+    expect(Math.min(...vectorWidths)).toBeLessThan(result.definition.pageSize === "A4" ? 500 : 700);
+    expect(nestedTable?.reduce((sum, width) => sum + Number.parseFloat(width), 0)).toBeCloseTo(100);
+    const listHeadingWidths: number[] = [];
+    const findListHeadings = (value: unknown, insideList = false): void => {
+      if (Array.isArray(value)) return value.forEach((item) => findListHeadings(item, insideList));
+      if (!value || typeof value !== "object") return;
+      const node = value as { ul?: object[]; ol?: object[]; stack?: object[]; canvas?: { x2?: number }[] };
+      const nextInsideList = insideList || Boolean(node.ul || node.ol);
+      if (nextInsideList && node.canvas) listHeadingWidths.push(...node.canvas.map(({ x2 }) => x2 ?? 0));
+      Object.values(value).forEach((item) => findListHeadings(item, nextInsideList));
+    };
+    findListHeadings(result.definition.content);
+    expect(listHeadingWidths.some((width) => width > 0)).toBe(true);
+    expect(Math.max(...listHeadingWidths)).toBeLessThan(result.definition.pageSize === "A4" ? 500 : 700);
+  });
+
+  it("fails recoverably when narrow page margins leave no safe width for a seven-column table", () => {
+    const model = createDocumentModel("| A | B | C | D | E | F | G |\n|---|---|---|---|---|---|---|\n| a | b | c | d | e | f | g |");
+    model.settings.margins = { top: 20, right: 95, bottom: 20, left: 95 };
+    expect(() => buildPdfDefinition(model)).toThrow(/no safe text width/i);
+  });
+
+  it("does not validate or load skipped header/footer content on a cover-only document", () => {
+    const model = createDocumentModel("");
+    model.settings.cover.enabled = true;
+    model.settings.header = { enabled: true, text: "\uE000", alignment: "center" };
+    model.settings.footer = { enabled: true, text: "\uE001", alignment: "right" };
+    const result = buildPdfDefinition(model);
+    expect(result.definition.header).toBeUndefined();
+    expect(result.definition.footer).toBeUndefined();
+    expect(result.fontPlan.assets).toEqual([]);
+    expect(result.diagnostics.some(({ message }) => /U\+E000|U\+E001/.test(message))).toBe(false);
   });
 
   it("retains leading, repeated, and trailing explicit page-break directives", () => {

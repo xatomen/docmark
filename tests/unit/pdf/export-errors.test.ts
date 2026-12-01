@@ -10,6 +10,8 @@ describe("native PDF export errors", () => {
     ["The header cannot be placed safely with a margin below 10 mm", "decoration"],
     ["The footer text needs about 40 pt but its safe area is too small.", "decoration"],
     ["The footer contains an unbreakable Unicode token wider than its safe text area.", "decoration"],
+    ["The table cell contains an unbreakable Unicode token wider than its safe text area.", "layout"],
+    ["The code block contains an unbreakable Unicode token wider than its safe text area.", "layout"],
     ["PDF font integrity check failed: LiberationSans-Regular.ttf", "font"],
     ["Unexpected pdfmake renderer state", "renderer"],
   ] as const)("classifies %s without exposing implementation detail", (internalMessage, expectedCategory) => {

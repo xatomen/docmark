@@ -1,6 +1,7 @@
 import type { DocumentSettings } from "@/lib/document/settings";
 import type { ResolvedDocumentStyle } from "./types";
-import { mmToPoints, remToPoints } from "./units";
+import { emToPoints, mmToPoints } from "./units";
+import { applySafeAsciiTokenWrapping } from "../text-layout";
 
 type TextRunFactory = (
   text: string,
@@ -87,7 +88,6 @@ function columnNode(
   alignment: "left" | "center" | "right",
   text: object[],
   style: { font: string; fontSize: number; lineHeight: number; color: string; characterSpacing?: number },
-  wordBreak: boolean,
   absolute = true,
 ) {
   return {
@@ -100,7 +100,6 @@ function columnNode(
       lineHeight: style.lineHeight,
       color: style.color,
       ...(style.characterSpacing === undefined ? {} : { characterSpacing: style.characterSpacing }),
-      ...(wordBreak ? { wordBreak: "break-all" } : {}),
       ...(absolute ? { absolutePosition: { x, y } } : {}),
       margin: [0, 0, 0, 0],
     }],
@@ -114,6 +113,7 @@ export function composePdfPageChrome(
   style: ResolvedDocumentStyle,
   makeTextRuns: TextRunFactory,
   primaryFontFamily: string,
+  hasContentPages: boolean,
 ): PdfPageChrome {
   const { page, tokens, typography } = style;
   const coverContent: object[] = [];
@@ -144,9 +144,12 @@ export function composePdfPageChrome(
     const titleLines = titleText ? estimateWrappedLines(titleText, titleSize, coverWidth, "cover") : 0;
     const subtitleLines = subtitleText ? estimateWrappedLines(subtitleText, subtitleSize, coverWidth, "cover") : 0;
     const metadataLines = metadataText.reduce((sum, value) => sum + estimateWrappedLines(value, metadataSize, coverWidth, "cover"), 0);
-    const titleHeight = titleLines * titleSize * 1.12;
+    // Embedded-font metrics give pdfmake a taller line box than the nominal
+    // font size. Leave a 30% guard over the requested line-height so measured
+    // cover blocks cannot collide when the font's ascent/descent differs.
+    const titleHeight = titleLines * titleSize * 1.12 * 1.3;
     const subtitleHeight = subtitleLines * subtitleSize * 1.35;
-    const subtitleGap = subtitleText ? remToPoints(1.2 * 1.35, baseSize) : 0;
+    const subtitleGap = subtitleText ? emToPoints(1.2, subtitleSize) : 0;
     const metadataHeight = metadataLines * metadataSize * 1.55;
     const mainPadding = coverWidth * 0.08 * 2;
     const metadataBottomPadding = coverWidth * 0.02;
@@ -159,37 +162,40 @@ export function composePdfPageChrome(
     let contentNodes = 0;
     if (titleText) {
       const top = coverTop + Math.max(0, (coverHeight - mainHeight - metadataHeight - metadataBottomPadding) / 2) + coverWidth * 0.08;
-      coverContent.push(columnNode(coverX, top, coverWidth, "center", titleRuns, {
+      coverContent.push(columnNode(coverX, top, coverWidth, "center", applySafeAsciiTokenWrapping(titleRuns, coverWidth, titleSize), {
         font: primaryFontFamily, fontSize: titleSize, lineHeight: 1.12,
         color: tokens.coverTitleColor, characterSpacing: -0.025 * titleSize,
-      }, /(?:^|\s)[\x21-\x7e]{49,}(?:\s|$)/u.test(titleText)));
+      }));
       contentNodes += 1;
     }
     if (subtitleText) {
       const top = coverTop + Math.max(0, (coverHeight - mainHeight - metadataHeight - metadataBottomPadding) / 2)
         + coverWidth * 0.08 + titleHeight + subtitleGap;
-      coverContent.push(columnNode(coverX, top, coverWidth, "center", subtitleRuns, {
+      coverContent.push(columnNode(coverX, top, coverWidth, "center", applySafeAsciiTokenWrapping(subtitleRuns, coverWidth, subtitleSize), {
         font: primaryFontFamily, fontSize: subtitleSize, lineHeight: 1.35, color: tokens.coverSubtitleColor,
-      }, /(?:^|\s)[\x21-\x7e]{49,}(?:\s|$)/u.test(subtitleText)));
+      }));
       contentNodes += 1;
     }
     let metadataTop = coverBottom - metadataBottomPadding - metadataHeight;
     for (const runs of metadataFields) {
       const text = displayText(runs);
       const lines = estimateWrappedLines(text, metadataSize, coverWidth, "cover");
-      coverContent.push(columnNode(coverX, metadataTop, coverWidth, "center", runs, {
+      coverContent.push(columnNode(coverX, metadataTop, coverWidth, "center", applySafeAsciiTokenWrapping(runs, coverWidth, metadataSize), {
         font: primaryFontFamily, fontSize: metadataSize, lineHeight: 1.55, color: tokens.coverMetadataColor,
-      }, /(?:^|\s)[\x21-\x7e]{49,}(?:\s|$)/u.test(text)));
+      }));
       metadataTop += lines * metadataSize * 1.55;
       contentNodes += 1;
     }
     if (contentNodes === 0) {
       // Keep the explicitly enabled, entirely empty cover as one physical page.
-      coverContent.push({ text: "", absolutePosition: { x: coverX, y: coverTop } });
+      // An empty text run still asks pdfmake for defaultStyle.font. A no-op
+      // canvas keeps the physical cover page without loading a font asset.
+      coverContent.push({ canvas: [], absolutePosition: { x: coverX, y: coverTop } });
     }
   }
 
   const decoration = (kind: "header" | "footer"): PageCallback | undefined => {
+    if (!hasContentPages) return undefined;
     const configured = settings[kind];
     if (!configured.enabled || configured.text.length === 0) return undefined;
     const marginMm = kind === "header" ? page.marginsMm.top : page.marginsMm.bottom;
@@ -203,7 +209,7 @@ export function composePdfPageChrome(
     const text = displayText(textRuns);
     const slotWidth = page.contentWidthPt / 3;
     const lines = estimateWrappedLines(text, fontSize, slotWidth, kind);
-    const textHeight = lines * fontSize * typography.lineHeight;
+    const textHeight = lines * fontSize * typography.lineHeight * 1.3;
     if (textHeight > areaPt) {
       throw new Error(`The ${kind} text needs about ${Math.ceil(textHeight)} pt but its ${areaMm} mm physical area is too small. Shorten the text or increase the ${kind} margin.`);
     }
@@ -211,7 +217,7 @@ export function composePdfPageChrome(
     const slot = configured.alignment === "left" ? 0 : configured.alignment === "center" ? 1 : 2;
     const x = leftPt + slot * slotWidth;
     const y = (areaPt - textHeight) / 2;
-    const useBreakAll = text.split(/\s+/u).some((token) => /^[\x21-\x7e]+$/u.test(token) && token.length > 48);
+    const wrappedRuns = applySafeAsciiTokenWrapping(textRuns, slotWidth, fontSize);
     const preparedStyle = {
       font: primaryFontFamily,
       fontSize,
@@ -220,7 +226,7 @@ export function composePdfPageChrome(
     };
     return (pageNumber) => {
       if (settings.cover.enabled && pageNumber === 1) return null;
-      return columnNode(x, y, slotWidth, configured.alignment, textRuns, preparedStyle, useBreakAll, false);
+      return columnNode(x, y, slotWidth, configured.alignment, wrappedRuns, preparedStyle, false);
     };
   };
 
