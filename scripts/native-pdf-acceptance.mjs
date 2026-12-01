@@ -1,6 +1,6 @@
 import { createServer } from "vite";
 import { chromium } from "@playwright/test";
-import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { getDocument, OPS } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { copyFile, mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -8,8 +8,9 @@ import assert from "node:assert/strict";
 import path from "node:path";
 
 const root = process.cwd();
-const out = path.join(root, "artifacts/m7.3");
+const out = path.join(root, "artifacts/m7.4");
 await mkdir(out, { recursive: true });
+const documentStyleContentWidth = (pageView) => pageView[2] - (40 * 72 / 25.4);
 const toCodePoints = (value) => Array.from(value, (character) => `U+${character.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`);
 const extractBracketed = (text, label) => {
   const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -36,6 +37,7 @@ try {
   if (!address || typeof address === "string") throw new Error("Could not resolve the acceptance server port");
   const origin = `http://127.0.0.1:${address.port}`;
   const { PDF_FONT_REGISTRY, DOCUMENT_PDF_FONT_MAPPINGS } = await server.ssrLoadModule("/src/lib/pdf/fonts/registry.ts");
+  const { PDF_THEME_TOKENS } = await server.ssrLoadModule("/src/lib/pdf/styles/theme-tokens.ts");
   const { DOCUMENT_FONT_REGISTRY } = await server.ssrLoadModule("/src/lib/document/font-registry.ts");
   browser = await chromium.launch({
     headless: true,
@@ -67,7 +69,269 @@ try {
   await page.waitForFunction(() => typeof window.generatePdf === "function");
 
   const fixture = await readFile(path.join(root, "tests/fixtures/pdf-engine-comparison.md"), "utf8");
+  const visualFixture = await readFile(path.join(root, "tests/fixtures/m7.4-visual-fidelity.md"), "utf8");
+  const markdownFence = String.fromCharCode(96).repeat(3);
+  const blockStyleSource = `## Section border sample
+
+The block fixture tests inline \`code\`, **bold**, *italic*, and a safe [link](https://example.com/block-style).
+
+> Quote with **emphasis**, inline \`code\`, a [safe link](https://example.com/quote), and Unicode ₽.
+>
+> - Nested quote list
+> - Another item
+>
+> > Nested quote with more text.
+
+\`\`\`text
+    indented code
+
+    second block line
+\`\`\`
+
+| Start | Center | End | Empty |
+|:---|:---:|---:|---|
+| **Bold** | \`inline()\` | [safe](https://example.com/table) | |
+| ₽ fallback | centered cell | 42 | |
+
+3. Ordered start
+4. Next item
+   - Nested unordered
+   - Child
+
+- [x] Checked task
+- [ ] Unchecked task
+
+---
+
+After the horizontal rule.`;
+  const longCodeLines = Array.from({ length: 180 }, (_, index) => `    const value_${String(index + 1).padStart(3, "0")} = ${index + 1}; // CODE-LINE-${String(index + 1).padStart(3, "0")}`).join("\n");
+  const nearPageCodeLines = Array.from({ length: 48 }, (_, index) => `    // NEAR-LINE-${String(index + 1).padStart(3, "0")}`).join("\n");
+  const longQuote = Array.from({ length: 80 }, (_, index) => `> Quote paragraph ${String(index + 1).padStart(3, "0")}: this is long enough to verify natural page flow, inner padding and extraction across page fragments.`).join("\n>\n");
+  const longTableRows = Array.from({ length: 72 }, (_, index) => `| ROW-${String(index + 1).padStart(3, "0")} | Repeated body content remains readable on every physical page | ${index + 1} |`).join("\n");
+  const wideTable = `| A | B | C | D | E | F | G | H |\n|---|---|---|---|---|---|---|---|\n| ${Array.from({ length: 8 }, (_, i) => `C${i + 1}`).join(" | ")} |`;
+  const longTableIdentifier = `IDENTIFIER_${"segment_".repeat(24)}END`;
+  const overlongHyphenatedSegment = `${"W".repeat(200)}-END`;
+  const coverThemes = ["default", "technical", "academic", "minimal"].map((theme) => ({
+    name: `page-chrome-cover-${theme}`,
+    source: "# BODY-MARKER\n\nThe cover is a separate physical sheet.",
+    options: { settings: { theme, cover: { enabled: true, title: "COVER-TITLE", subtitle: "COVER-SUBTITLE", author: "COVER-AUTHOR", organization: "COVER-ORG", date: "COVER-DATE" } } },
+    expectedPages: [["COVER-TITLE", "COVER-SUBTITLE", "COVER-AUTHOR", "COVER-ORG", "COVER-DATE"], ["BODY-MARKER"]],
+    coverGeometry: true,
+  }));
+  const coverLayoutFields = ["COVER-TTL", "COVER-SUB", "COVER-AUTH", "COVER-ORG", "COVER-DATE"];
+  const coverLayoutSettings = {
+    enabled: true,
+    title: "COVER-TTL ONE\nCOVER-TTL TWO",
+    subtitle: "COVER-SUB ONE\nCOVER-SUB TWO Niño acción ₽ 😀",
+    author: "COVER-AUTH ONE\nCOVER-AUTH TWO",
+    organization: "COVER-ORG ONE\nCOVER-ORG TWO",
+    date: "COVER-DATE ONE\nCOVER-DATE TWO",
+  };
+  const coverLayoutCases = ["Montserrat", "Georgia", "Arial"].map((fontFamily) => ({
+    name: `page-chrome-cover-layout-${fontFamily.toLowerCase().replace(/[^a-z]+/gu, "-")}`,
+    source: "Cover layout audit body.",
+    options: { settings: { typography: { fontFamily, fontSize: 16 }, cover: coverLayoutSettings } },
+    expected: ["COVER-TTL ONE", "COVER-TTL TWO", "COVER-SUB TWO", "COVER-AUTH TWO", "COVER-ORG TWO", "COVER-DATE TWO", "Cover layout audit body"],
+    coverLayoutAudit: { fields: coverLayoutFields, insetMm: 12, fontFamily },
+  }));
+  const decorationAlignments = ["left", "center", "right"].flatMap((alignment) => [
+    { name: `page-chrome-header-${alignment}`, kind: "header", marker: `HEADER-${alignment.toUpperCase()}` },
+    { name: `page-chrome-footer-${alignment}`, kind: "footer", marker: `FOOTER-${alignment.toUpperCase()}` },
+  ].map(({ name, kind, marker }) => ({
+    name,
+    source: `First page body.\n\n:::pagebreak\n:::\n\nSecond page body.`,
+    options: { settings: { margins: { top: 20, right: 30, bottom: 25, left: 10 }, [kind]: { enabled: true, text: marker, alignment } } },
+    expectedPages: [[marker, "First page body"], [marker, "Second page body"]],
+    decorationGeometry: { kind, alignment, marker, leftMm: 10, rightMm: 30, marginMm: kind === "header" ? 20 : 25 },
+  })));
+  const pageChromeCases = [
+    ...coverThemes,
+    ...coverLayoutCases,
+    { name: "page-chrome-cover-only", source: "", options: { settings: { cover: { enabled: true, title: "ONLY-COVER" } } }, expectedPages: [["ONLY-COVER"]] },
+    { name: "page-chrome-empty-cover", source: "", options: { settings: { cover: { enabled: true } } }, expectedPages: [[]], expectedOnlyFonts: [] },
+    { name: "page-chrome-title-only-cover", source: "Body marker.", options: { settings: { cover: { enabled: true, title: "TITLE-ONLY" } } }, expectedPages: [["TITLE-ONLY"], ["Body marker"]] },
+    { name: "page-chrome-empty-document-no-cover", source: "", expectedPages: [[]], expectedOnlyFonts: [] },
+    { name: "page-chrome-cover-explicit-blanks", source: "First body.\n\n:::pagebreak\n:::\n\n:::pagebreak\n:::\n\nThird body.", options: { settings: { cover: { enabled: true, title: "COVER-BLANKS" } } }, expectedPages: [["COVER-BLANKS"], ["First body"], [], ["Third body"]] },
+    { name: "page-chrome-cover-trailing-break", source: "Last body.\n\n:::pagebreak\n:::" , options: { settings: { cover: { enabled: true, title: "COVER-TRAILING" } } }, expectedPages: [["COVER-TRAILING"], ["Last body"], []] },
+    { name: "page-chrome-cover-letter-landscape", source: "Letter landscape body.", paper: "letter-landscape", options: { settings: { pageSize: "letter", orientation: "landscape", margins: { top: 25, right: 15, bottom: 30, left: 35 }, cover: { enabled: true, title: "LETTER-LANDSCAPE" } } }, expectedPages: [["LETTER-LANDSCAPE"], ["Letter landscape body"]] },
+    { name: "page-chrome-cover-long-fields", source: "Long cover body.", options: { settings: { cover: { enabled: true, title: "Long title for cover wrapping safely across a few lines", subtitle: "First subtitle line\nSecond subtitle line", author: "A long configured author name that wraps without being truncated", organization: "A local organization name with enough words to verify natural wrapping", date: "2026-11-30" } } }, expected: ["Long title", "Second subtitle line", "A long configured author", "A local organization", "2026-11-30", "Long cover body"] },
+    { name: "page-chrome-cover-unicode", source: "Unicode body.", options: { settings: { cover: { enabled: true, title: "Español acción niño ₽ 😀", subtitle: "Japanese 漢" } } }, expected: ["Español", "acción", "niño", "₽", "U+1F600", "U+6F22"], expectedFallbackFamilies: ["DocmarkSignatureSans"], expectedUnsupportedCodePoints: ["U+1F600", "U+6F22"] },
+    { name: "page-chrome-unicode-header-footer", source: "Unicode body.", options: { settings: { header: { enabled: true, text: "HEADER niño ₽ 😀", alignment: "left" }, footer: { enabled: true, text: "FOOTER acción", alignment: "right" } } }, expected: ["HEADER", "niño", "₽", "U+1F600", "FOOTER", "acción"], expectedFallbackFamilies: ["DocmarkSignatureSans"], expectedUnsupportedCodePoints: ["U+1F600"] },
+    { name: "page-chrome-plain-text-security", source: "Security body.", options: { settings: { margins: { top: 30, bottom: 30 }, cover: { enabled: true, title: "<script>javascript:alert(1)</script>", subtitle: "[remote](https://example.com) ![x](https://example.com/x.svg) <svg onload=alert(1)>" }, header: { enabled: true, text: "<img src=https://example.com/x onerror=alert(1)>", alignment: "left" }, footer: { enabled: true, text: "javascript: https://example.com plain text", alignment: "right" } } }, expected: ["<script>", "javascript:alert(1", "</script>", "[remote]", "https://example.com", "<svg", "<img", "onerror=alert(1)>", "Security body"], expectedPages: [["<script>", "javascript:alert(1", "[remote]", "<svg"], ["<img", "onerror=alert(1)>", "Security body"]], securityInspection: true, expectedLinks: [] },
+    { name: "page-chrome-cover-overflow", source: "", options: { settings: { cover: { enabled: true, title: "Excessively long title ".repeat(100) } } }, expectedError: "Cover content is too long" },
+    { name: "page-chrome-decoration-overflow", source: "Body.", options: { settings: { header: { enabled: true, text: "A very long wrapping header that cannot fit into the configured top margin. ".repeat(10), alignment: "left" } } }, expectedError: "header text needs about" },
+    { name: "page-chrome-small-margin-rejected", source: "Body.", options: { settings: { margins: { top: 5 }, header: { enabled: true, text: "Header", alignment: "left" } } }, expectedError: "margin below 10 mm" },
+    { name: "page-chrome-code-only-no-decoration", source: "```text\nconst value = 1;\n```", expected: ["const", "value"], expectedOnlyFonts: ["LiberationMono"] },
+    { name: "page-chrome-code-only-with-decoration", source: "```text\nconst value = 1;\n```", options: { settings: { header: { enabled: true, text: "Code page", alignment: "left" } } }, expected: ["const", "value", "Code page"], expectedFontFamilies: ["LiberationMono", "LiberationSans"] },
+    ...decorationAlignments,
+  ];
   const cases = [
+    ...pageChromeCases,
+    ...["default", "technical", "academic", "minimal"].map((theme) => ({
+      name: `style-theme-${theme}`,
+      source: visualFixture,
+      options: { settings: { theme } },
+      expected: ["Document styling and visual fidelity", "Heading two", "Heading six", "First list item", "blockquote", "Theme", "answer"],
+    })),
+    ...["default", "technical", "academic", "minimal"].map((theme) => ({
+      name: `style-paragraph-spacing-${theme}`,
+      source: "First spacer paragraph.\n\nSecond spacer paragraph.",
+      options: { settings: { theme } },
+      expected: ["First spacer paragraph", "Second spacer paragraph"],
+    })),
+    ...[9, 10, 11, 12, 14, 16].map((fontSize) => ({
+      name: `style-font-size-${fontSize}`,
+      source: "# Scaled heading\n\nTypography changes with the chosen base size.",
+      options: { settings: { typography: { fontSize } } },
+      expected: ["Scaled heading", "Typography changes"],
+    })),
+    ...["left", "center", "right", "justify"].map((alignment) => ({
+      name: `style-alignment-${alignment}`,
+      source: `Alignment marker ${alignment}: alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu. ${"The long line measures paragraph placement and justification across the printable width. ".repeat(3)}`,
+      options: { settings: { typography: { alignment } } },
+      expected: [`Alignment marker ${alignment}`],
+    })),
+    ...["default", "technical", "academic", "minimal"].map((theme) => ({
+      name: `block-style-theme-${theme}`,
+      source: blockStyleSource,
+      options: { settings: { theme } },
+      expected: ["Section border sample", "Quote with", "indented", "code", "second", "line", "centered cell", "Checked task", "After the horizontal rule"],
+      expectedLinks: ["https://example.com/block-style", "https://example.com/quote", "https://example.com/table"],
+      securityInspection: true,
+    })),
+    ...["default", "technical", "academic", "minimal"].map((theme) => ({
+      name: `block-style-h2-border-${theme}`,
+      source: "## Vector border measurement",
+      options: { settings: { theme } },
+      expected: ["Vector border measurement"],
+      headingBorderTheme: theme,
+    })),
+    {
+      name: "block-style-long-blockquote",
+      source: `${longQuote}\n>\n> - Nested list also remains in the quote.\n>\n> > Nested quote ends after a page boundary.\n\nOutside quote continuation.`,
+      options: { settings: { theme: "technical" } },
+      expected: ["Quote paragraph 001", "Quote paragraph 080", "Outside quote continuation"],
+      minimumPages: 2,
+      verifyTextBounds: true,
+    },
+    {
+      name: "block-style-code-near-page-limit",
+      source: `Before code.\n\n${markdownFence}text\n${nearPageCodeLines}\n${markdownFence}\n\nAfter near-page code.`,
+      options: { settings: { theme: "academic" } },
+      expected: ["Before code", "NEAR-LINE-001", "NEAR-LINE-048", "After near-page code"],
+      expectedLineCount: 48,
+      verifyTextBounds: true,
+    },
+    {
+      name: "block-style-code-multipage",
+      source: `Before multipage code.\n\n${markdownFence}text\n${longCodeLines}\n${markdownFence}\n\nAfter multipage code.`,
+      options: { settings: { theme: "technical" } },
+      expected: ["Before multipage code", "CODE-LINE-001", "CODE-LINE-180", "After multipage code"],
+      expectedLineCount: 180,
+      minimumPages: 3,
+      expectedFontFamilies: ["LiberationMono", "LiberationSans"],
+      verifyTextBounds: true,
+    },
+    {
+      name: "block-style-code-long-identifiers",
+      source: `${markdownFence}text\nconst ${"unbroken_identifier_".repeat(16)} = 1;\n${markdownFence}\n\nAfter long line.`,
+      expected: ["unbroken_identifier", "After long line"],
+      expectedFontFamilies: ["LiberationMono", "LiberationSans"],
+      verifyTextBounds: true,
+    },
+    {
+      name: "block-style-hyphenated-overlong-segment-contexts",
+      paper: "a4-landscape",
+      source: `Inline ${String.fromCharCode(96)}${overlongHyphenatedSegment}${String.fromCharCode(96)}.\n\n${markdownFence}text\n${overlongHyphenatedSegment}\n${markdownFence}\n\n| ID | Value |\n|---|---|\n| table | ${overlongHyphenatedSegment} |\n\n> Outer quote ${overlongHyphenatedSegment}\n>\n> > Nested quote ${overlongHyphenatedSegment}`,
+      options: { settings: {
+        pageSize: "a4", orientation: "landscape", typography: { fontSize: 9 },
+        margins: { top: 60, right: 20, bottom: 60, left: 20 },
+        header: { enabled: true, text: overlongHyphenatedSegment, alignment: "left" },
+        footer: { enabled: true, text: overlongHyphenatedSegment, alignment: "right" },
+      } },
+      expected: ["Inline", "Nested quote", "END"],
+      expectedNormalizedTextIncludes: overlongHyphenatedSegment,
+      expectedHyphenatedTokenOccurrences: { token: overlongHyphenatedSegment, minimum: 7 },
+      verifyTextBounds: true,
+    },
+    {
+      name: "page-chrome-cover-hyphenated-overlong-segment",
+      source: "Cover body marker.",
+      options: { settings: { typography: { fontSize: 9 }, cover: { enabled: true, title: overlongHyphenatedSegment } } },
+      expectedError: "Cover content is too long to fit safely",
+    },
+    { name: "block-style-code-empty", source: "```text\n```\n\nFollowing empty code block.", expected: ["Following empty code block"], expectedOnlyFonts: ["LiberationSans"] },
+    {
+      name: "block-style-code-unicode-fallback",
+      source: "```text\n    const price = '₽';\n```\n\nAfter code.",
+      expected: ["price", "₽", "After code"],
+      expectedFontFamilies: ["LiberationMono", "LiberationSans", "DocmarkSignatureSans"],
+      expectedFallbackFamilies: ["DocmarkSignatureSans"],
+      expectedTextSequence: "const price = '₽';",
+    },
+    {
+      name: "block-style-wide-table-eight-columns",
+      source: `${wideTable}\n\nAfter wide table.`,
+      expected: ["C1", "C8", "After wide table"],
+      verifyTextBounds: true,
+    },
+    {
+      name: "block-style-table-long-identifier",
+      source: `| ID | Description |\n|---|---|\n| 1 | ${longTableIdentifier} |\n\nAfter long identifier.`,
+      expected: ["IDENTIFIER", "After long identifier"],
+      expectedNormalizedTextIncludes: longTableIdentifier,
+      verifyTextBounds: true,
+    },
+    {
+      name: "block-style-table-multipage",
+      source: `| ID | Description | Value |\n|---|---|---:|\n${longTableRows}\n\nAfter multipage table.`,
+      expected: ["ROW-001", "ROW-072", "After multipage table"],
+      minimumPages: 2,
+      verifyTextBounds: true,
+    },
+    {
+      name: "block-style-long-table-row",
+      source: `| ID | Content |\n|---|---|\n| LONG-ROW | ${"Long wrapped cell content remains in its table row. ".repeat(70)} |\n\nAfter long row.`,
+      expected: ["LONG-", "ROW", "After long row"],
+      minimumPages: 2,
+      verifyTextBounds: true,
+    },
+    {
+      name: "block-style-long-line-list-and-tasks",
+      source: `5. Started at five with [safe link](https://example.com/list).\n6. Multiline list item with inline \`code\`.\n   - Nested child with ₽ fallback.\n\n- [x] Checked task remains checked.\n- [ ] Unchecked task remains unchecked.\n\n| A | B |\n|:---|---:|\n| | [safe](https://example.com/table-task) |\n\n---`,
+      expected: ["5.", "Started at five", "Checked task", "Unchecked task", "safe"],
+      expectedLinks: ["https://example.com/list", "https://example.com/table-task"],
+      securityInspection: true,
+    },
+    { name: "block-style-horizontal-rule-only", source: "---", expectedPages: [[]], expectedOnlyFonts: [] },
+    {
+      name: "style-asymmetric-margins",
+      source: "# Margin coordinate\n\nThe left edge follows the independent millimeter margin.",
+      options: { settings: { margins: { top: 18, right: 12, bottom: 24, left: 35 } } },
+      expected: ["Margin coordinate", "left edge"],
+      expectedMarginsPt: [35 * 72 / 25.4, 18 * 72 / 25.4, 12 * 72 / 25.4, 24 * 72 / 25.4],
+    },
+    {
+      name: "style-letter-landscape",
+      source: "# Letter landscape\n\nThe native PDF uses the Letter landscape media box.",
+      options: { settings: { pageSize: "letter", orientation: "landscape" } },
+      paper: "letter-landscape",
+      expected: ["Letter landscape"],
+    },
+    {
+      name: "style-heading-hierarchy",
+      source: "# H1 hierarchy\n\n## H2 hierarchy\n\n### H3 hierarchy\n\n#### H4 hierarchy\n\n##### H5 hierarchy\n\n###### H6 hierarchy",
+      expected: ["H1 hierarchy", "H2 hierarchy", "H3 hierarchy", "H4 hierarchy", "H5 hierarchy", "H6 hierarchy"],
+    },
+    {
+      name: "style-hyperlink-fallback",
+      source: "**Styled fallback:** [safe currency ₽ link](https://example.com/m7.4-style) and `inline code`.",
+      options: { settings: { theme: "technical", typography: { alignment: "justify" } } },
+      expected: ["Styled fallback", "currency", "₽", "inline", "code"],
+      expectedFallbackFamilies: ["DocmarkSignatureSans"],
+      expectedLinks: ["https://example.com/m7.4-style"],
+      securityInspection: true,
+    },
     { name: "basic-document", source: "# Título\n\nInformación y **negrita** con *cursiva*, ***ambos*** y `inlineToken`.", expected: ["Título", "Información", "inlineToken"] },
     { name: "unicode-document", source: "# Español\n\nInformación, acción, niño, pingüino, ¿Cómo estás? ¡Excelente!", expected: ["Información", "niño", "pingüino", "¿Cómo"] },
     { name: "tables-and-lists", source: "3. primero\n4. segundo\n   - anidado\n\n| A | B |\n|---|---|\n| celda | valor |", expected: ["primero", "segundo", "anidado", "celda", "valor"] },
@@ -75,14 +339,14 @@ try {
     { name: "code-only", source: "```txt\nconst value = 1;\n```", expected: ["const", "value", "1;"], expectedFontFamilies: ["LiberationMono"], expectedOnlyFonts: ["LiberationMono"] },
     { name: "code-only-page-breaks", source: "```txt\nfirstCode\n```\n\n:::pagebreak\n:::\n\n```txt\nsecondCode\n```", expectedPages: [["firstCode"], ["secondCode"]], expectedOnlyFonts: ["LiberationMono"] },
     { name: "inline-code-only", source: "`onlyInlineCode`", expected: ["onlyInlineCode"], expectedOnlyFonts: ["LiberationMono"] },
-    { name: "empty-table-cells-with-code", source: "| code | empty |\n|---|---|\n| `tableCode` | |", expected: ["tableCode"], expectedOnlyFonts: ["LiberationSans", "LiberationMono"] },
+    { name: "empty-table-cells-with-code", source: "| code | empty |\n|---|---|\n| `tableCode` | |", expected: ["tableCode"], expectedOnlyFonts: ["LiberationSans-Bold", "LiberationMono"] },
     { name: "fallback-glyphs-only", source: "₽₹₸₺₼", expected: ["₽", "₹", "₸", "₺", "₼"], expectedOnlyFonts: ["DocmarkSignatureSans-Regular"] },
     { name: "fallback-priority-unsupported-tail", source: "ԤԥԦԧԨԩԮԯ⁒⁰ⁱ₸₹₺₼₽KÅ⅄Ↄ∅▷◁ⱮⱯ😀", expected: ["Ԥ", "Ɐ", "U+1F600"], expectedDiagnostics: ["U+1F600"], expectedOnlyFonts: ["LiberationSans", "DocmarkSignatureSans-Regular"] },
     { name: "empty-document", source: "", expectedPages: [[]], expectedOnlyFonts: [] },
     { name: "explicit-page-break", source: "# Primera\n\n:::pagebreak\n:::\n\n# Segunda", expectedPages: [["Primera"], ["Segunda"]] },
-    { name: "leading-page-break", source: ":::pagebreak\n:::\n\nInicio", expectedPages: [["Inicio"]] },
+    { name: "leading-page-break", source: ":::pagebreak\n:::\n\nInicio", expectedPages: [[], ["Inicio"]] },
     { name: "trailing-page-break", source: "Contenido\n\n:::pagebreak\n:::", expectedPages: [["Contenido"], []] },
-    { name: "consecutive-page-breaks", source: "Primero\n\n:::pagebreak\n:::\n\n:::pagebreak\n:::\n\nSegundo", expectedPages: [["Primero"], ["Segundo"]] },
+    { name: "consecutive-page-breaks", source: "Primero\n\n:::pagebreak\n:::\n\n:::pagebreak\n:::\n\nSegundo", expectedPages: [["Primero"], [], ["Segundo"]] },
     { name: "letter-landscape", source: "# Landscape", options: { landscape: true }, expected: ["Landscape"], paper: "letter-landscape" },
     { name: "code-indentation", source: "```python\ndef outer():\n    first = 1\n\n        nested = first + 1\n    return nested\n```\n\n```yaml\nroot:\n  list:\n    - value\n```\n\n```json\n{\n  \"root\": {\n    \"enabled\": true\n  }\n}\n```", expected: ["def", "outer():", "first", "nested", "return", "root:", "-", '"enabled":'] },
     { name: "line-height-compact", source: "Paragraph spacing test: alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu. ".repeat(3), options: { settings: { margins: { left: 70, right: 70 }, typography: { lineHeight: 1.2 } } }, expected: ["Paragraph spacing test"] },
@@ -102,7 +366,7 @@ try {
     { name: "unicode-greek-cyrillic", source: "Greek: Ελληνικά, final ς; Cyrillic: Кириллица, Ёж.", expected: ["Ελληνικά", "ς", "Кириллица", "Ёж"] },
     { name: "unicode-mathematical-symbols", source: "Supported: ∑ − → ≤ ≥ ±. Fallback: ⟨x⟩ ∈ ⇒.", expected: ["∑", "−", "→", "≤", "≥", "±", "⟨", "x", "⟩", "∈", "⇒"], expectedTextSequence: "Fallback:", expectedFallbackFamilies: ["DejaVuMathTeXGyre"] },
     { name: "unicode-styled-fallback", source: "**bold ₽**, *italic ₽*, ***both ₽***, ~~strike ₽~~.", expected: ["bold", "italic", "both", "strike", "₽"], expectedTextSequence: "bold ₽, italic ₽, both ₽, strike ₽.", expectedFallbackFamilies: ["DocmarkSignatureSans"], expectedFontFamilies: ["DocmarkSignatureSans-Bold", "DocmarkSignatureSans-Italic", "DocmarkSignatureSans-BoldItalic"] },
-    { name: "unicode-monospace", source: "```text\n    price = \"₽\"\n    next = \"e\u0301\"\n```", expected: ["price", "=", "₽", "next", "é"], expectedFallbackFamilies: ["DocmarkSignatureSans"], expectedFontFamilies: ["LiberationMono", "DocmarkSignatureSans"] },
+    { name: "unicode-monospace", source: "```text\n    price = \"₽\"\n    next = \"e\u0301\"\n```", expected: ["price", "=", "₽", "next"], expectedFallbackFamilies: ["DocmarkSignatureSans"], expectedFontFamilies: ["LiberationMono", "DocmarkSignatureSans"] },
     { name: "unicode-unsupported-glyphs", source: "Unavailable: 😀 漢字.", expected: ["Unavailable", "[U+1F600]", "[U+6F22]", "[U+5B57]"], expectedUnsupportedCodePoints: ["U+1F600", "U+6F22", "U+5B57"] },
     { name: "unicode-fallback-link", source: "[A₽B](https://example.com/fallback)", expected: ["A", "₽", "B"], expectedTextSequence: "A₽B", expectedFallbackFamilies: ["DocmarkSignatureSans"], expectedLinks: ["https://example.com/fallback"] },
     { name: "unicode-advanced-latin", source: "Crème brûlée — “Office”, ‘affinity’… £ € ¥ ₽ © ® ™; fi fl ffi.", expected: ["Crème", "brûlée", "Office", "affinity", "ffi"], expectedFallbackFamilies: ["DocmarkSignatureSans"] },
@@ -239,14 +503,21 @@ try {
   for (const item of cases) {
     const generationStart = performance.now();
     const result = await page.evaluate(([source, options]) => window.generatePdf(source, options), [item.source, item.options ?? {}]);
-    assert.ok(!result.error, `${item.name}: ${result.error ?? ""} ${result.cause ?? ""} fonts=${JSON.stringify(result.fonts)} assets=${JSON.stringify(result.assets)}`);
     const generationMs = performance.now() - generationStart;
+    if (item.expectedError) {
+      assert.ok(result.error?.includes(item.expectedError), `${item.name}: expected recoverable error containing ${item.expectedError}, received ${result.error ?? "a PDF"}`);
+      report.documents[item.name] = { recoverableError: result.error, generationMs, expectedError: item.expectedError };
+      report.generationMeasurements.push({ name: item.name, generationMs, outputBytes: 0, recoverableError: result.error });
+      continue;
+    }
+    assert.ok(!result.error, `${item.name}: ${result.error ?? ""} ${result.cause ?? ""} fonts=${JSON.stringify(result.fonts)} assets=${JSON.stringify(result.assets)}`);
     const bytes = Buffer.from(result.bytes);
     assert.ok(bytes.subarray(0, 5).equals(Buffer.from("%PDF-")), `${item.name}: PDF signature`);
     const file = path.join(out, `${item.name}.pdf`);
     await writeFile(file, bytes);
     const pdf = await getDocument({ data: new Uint8Array(bytes), useSystemFonts: true }).promise;
     const pages = [];
+    const measurements = {};
     const pdfjsRawPages = [];
     const annotations = [];
     const pageViews = [];
@@ -270,9 +541,88 @@ try {
         if (!expected.length) assert.equal(pages[index].trim(), "", `${item.name}: expected blank page ${index + 1}`);
       });
     }
-    if (item.name === "letter-landscape") {
+    if (item.coverGeometry) {
+      const coverItems = (await (await pdf.getPage(1)).getTextContent()).items.filter((entry) => "str" in entry && entry.str.trim());
+      const title = coverItems.find((entry) => entry.str.includes("COVER-TITLE"));
+      const author = coverItems.find((entry) => entry.str.includes("COVER-AUTHOR"));
+      assert.ok(title && author, `${item.name}: cover title and metadata coordinates must be measurable`);
+      const centerX = title.transform[4] + title.width / 2;
+      assert.ok(Math.abs(centerX - pageViews[0][2] / 2) < 4, `${item.name}: title must be centered on the physical page`);
+      assert.ok(author.transform[5] < 180, `${item.name}: metadata remains in the lower cover region`);
+      measurements.coverCoordinatesPt = {
+        title: { x: title.transform[4], y: title.transform[5], width: title.width, centerX },
+        author: { x: author.transform[4], y: author.transform[5], width: author.width },
+        insetPt: 20 * 72 / 25.4,
+      };
+    }
+    if (item.coverLayoutAudit) {
+      const geometry = item.coverLayoutAudit;
+      const coverPage = await pdf.getPage(1);
+      const coverContent = (await coverPage.getTextContent()).items.filter((entry) => "str" in entry && entry.str.trim());
+      const [pageLeft, pageBottom, pageRight, pageTop] = coverPage.view;
+      const insetPt = geometry.insetMm * 72 / 25.4;
+      const fields = geometry.fields.map((field) => {
+        const matching = coverContent.filter((entry) => entry.str.includes(field));
+        assert.ok(matching.length > 0, `${item.name}: ${field} is present on the cover`);
+        const bounds = {
+          left: Math.min(...matching.map((entry) => entry.transform[4])),
+          right: Math.max(...matching.map((entry) => entry.transform[4] + entry.width)),
+          bottom: Math.min(...matching.map((entry) => entry.transform[5])),
+          top: Math.max(...matching.map((entry) => entry.transform[5] + entry.height)),
+          lines: [...new Set(matching.map((entry) => Math.round(entry.transform[5] * 10) / 10))].sort((a, b) => b - a),
+        };
+        assert.ok(bounds.left >= pageLeft + insetPt - 1, `${item.name}: ${field} stays inside the left cover inset`);
+        assert.ok(bounds.right <= pageRight - insetPt + 1, `${item.name}: ${field} stays inside the right cover inset`);
+        assert.ok(bounds.bottom >= pageBottom + insetPt - 1, `${item.name}: ${field} stays inside the bottom cover inset`);
+        assert.ok(bounds.top <= pageTop - insetPt + 1, `${item.name}: ${field} stays inside the top cover inset`);
+        return { field, ...bounds };
+      });
+      for (let index = 1; index < fields.length; index += 1) {
+        assert.ok(fields[index - 1].bottom > fields[index].top, `${item.name}: ${fields[index - 1].field} and ${fields[index].field} do not overlap`);
+      }
+      measurements.coverLayoutGeometryPt = { fontFamily: geometry.fontFamily, insetPt, fields };
+    }
+    if (item.decorationGeometry) {
+      const geometry = item.decorationGeometry;
+      const pageWidth = pageViews[0][2];
+      const pageHeight = pageViews[0][3];
+      const contentLeft = geometry.leftMm * 72 / 25.4;
+      const contentWidth = pageWidth - (geometry.leftMm + geometry.rightMm) * 72 / 25.4;
+      const slotWidth = contentWidth / 3;
+      const slot = geometry.alignment === "left" ? 0 : geometry.alignment === "center" ? 1 : 2;
+      const expectedCenterX = contentLeft + slot * slotWidth + slotWidth / 2;
+      const areaPt = Math.max(geometry.marginMm, 10) * 72 / 25.4;
+      const positions = [];
+      for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+        const pageItems = (await (await pdf.getPage(pageNumber)).getTextContent()).items.filter((entry) => "str" in entry);
+        const marker = pageItems.find((entry) => entry.str.includes(geometry.marker));
+        assert.ok(marker, `${item.name}: ${geometry.marker} is present on physical page ${pageNumber}`);
+        const centerX = marker.transform[4] + marker.width / 2;
+        const centerYFromBottom = marker.transform[5] + marker.height / 2;
+        const targetCenterYFromBottom = geometry.kind === "header" ? pageHeight - areaPt / 2 : areaPt / 2;
+        if (geometry.alignment === "center") assert.ok(Math.abs(centerX - expectedCenterX) < 5, `${item.name}: center slot follows content-area center`);
+        if (geometry.alignment === "left") assert.ok(Math.abs(marker.transform[4] - contentLeft) < 4, `${item.name}: left slot follows content left edge`);
+        if (geometry.alignment === "right") assert.ok(Math.abs(marker.transform[4] + marker.width - (pageWidth - geometry.rightMm * 72 / 25.4)) < 5, `${item.name}: right slot follows content right edge`);
+        assert.ok(Math.abs(centerYFromBottom - targetCenterYFromBottom) < 12, `${item.name}: vertical center matches physical decoration area`);
+        positions.push({ pageNumber, x: marker.transform[4], y: marker.transform[5], width: marker.width, height: marker.height, centerX, centerYFromBottom });
+      }
+      measurements.decorationCoordinatesPt = { kind: geometry.kind, alignment: geometry.alignment, areaPt, positions };
+    }
+    if (item.minimumPages) assert.ok(pdf.numPages >= item.minimumPages, `${item.name}: expected at least ${item.minimumPages} naturally flowed pages, found ${pdf.numPages}`);
+    if (item.expectedMarginsPt) {
+      const firstItem = (await (await pdf.getPage(1)).getTextContent()).items.find((entry) => "str" in entry && entry.str.trim());
+      assert.ok(firstItem && Math.abs(firstItem.transform[4] - item.expectedMarginsPt[0]) < 3, `${item.name}: first text x position follows the left margin`);
+      measurements.measuredTextOriginPt = { x: firstItem.transform[4], y: firstItem.transform[5] };
+    }
+    if (item.paper === "letter-landscape") {
       assert.ok(Math.abs(pageViews[0][2] - 792) < 2);
       assert.ok(Math.abs(pageViews[0][3] - 612) < 2);
+    } else if (item.paper === "letter-portrait") {
+      assert.ok(Math.abs(pageViews[0][2] - 612) < 2);
+      assert.ok(Math.abs(pageViews[0][3] - 792) < 2);
+    } else if (item.paper === "a4-landscape") {
+      assert.ok(Math.abs(pageViews[0][2] - 841.89) < 2);
+      assert.ok(Math.abs(pageViews[0][3] - 595.28) < 2);
     } else {
       assert.ok(Math.abs(pageViews[0][2] - 595.28) < 2);
       assert.ok(Math.abs(pageViews[0][3] - 841.89) < 2);
@@ -346,6 +696,77 @@ try {
       const sortedGaps = [...gaps].sort((left, right) => left - right);
       report.lineHeightMeasurements[item.name] = sortedGaps[Math.floor(sortedGaps.length / 2)];
     }
+    if (item.name.startsWith("style-alignment-")) {
+      const pageContent = await (await pdf.getPage(1)).getTextContent();
+      const textItems = pageContent.items.filter((entry) => "str" in entry && entry.str.trim());
+      const first = textItems[0];
+      const pageWidthPt = pageViews[0][2];
+      const measured = { firstTextX: first.transform[4], firstTextWidth: first.width, pageWidthPt };
+      if (item.name.endsWith("center")) assert.ok(Math.abs(first.transform[4] - (pageWidthPt - first.width) / 2) < 4, `${item.name}: text is centered by its actual coordinates`);
+      if (item.name.endsWith("right")) assert.ok(Math.abs(first.transform[4] + first.width - (pageWidthPt - 56.7)) < 5, `${item.name}: text ends at the right margin`);
+      if (item.name.endsWith("left")) assert.ok(Math.abs(first.transform[4] - 56.7) < 3, `${item.name}: text starts at the left margin`);
+      if (item.name.endsWith("justify")) assert.ok(first.width > pageWidthPt - 2 * 56.7 - 4, `${item.name}: justified first line spans the available measure`);
+      measurements.measuredAlignment = measured;
+    }
+    if (item.name.startsWith("style-paragraph-spacing-")) {
+      const textItems = (await (await pdf.getPage(1)).getTextContent()).items.filter((entry) => "str" in entry && entry.str.trim());
+      const first = textItems.find((entry) => entry.str.includes("First spacer paragraph"));
+      const second = textItems.find((entry) => entry.str.includes("Second spacer paragraph"));
+      assert.ok(first && second, `${item.name}: both paragraph lines are extractable`);
+      const gapPt = first.transform[5] - second.transform[5];
+      report.themeParagraphSpacingMeasurements ??= {};
+      report.themeParagraphSpacingMeasurements[item.name.slice("style-paragraph-spacing-".length)] = gapPt;
+      measurements.paragraphBaselineGapPt = gapPt;
+    }
+    if (item.name.startsWith("style-font-size-")) {
+      const size = Number(item.name.slice("style-font-size-".length));
+      const heading = (await (await pdf.getPage(1)).getTextContent()).items.find((entry) => "str" in entry && entry.str.includes("Scaled heading"));
+      assert.ok(heading, `${item.name}: scaled heading is extractable`);
+      report.fontSizeHeadingHeights ??= {};
+      report.fontSizeHeadingHeights[size] = heading.height;
+      measurements.headingTextHeight = heading.height;
+    }
+    if (item.name === "style-heading-hierarchy") {
+      const items = (await (await pdf.getPage(1)).getTextContent()).items.filter((entry) => "str" in entry && /H[1-6] hierarchy/.test(entry.str));
+      const heights = Object.fromEntries(items.map((entry) => [entry.str.slice(0, 2), entry.height]));
+      assert.ok(heights.H1 > heights.H2 && heights.H2 > heights.H3 && heights.H3 > heights.H4, `${item.name}: rendered heading sizes have measurable hierarchy`);
+      assert.ok(Math.abs(heights.H5 - heights.H6) < 0.1, `${item.name}: H5/H6 retain inherited CSS size rather than invented sizes`);
+      measurements.headingHeightsPt = heights;
+    }
+    if (item.name.startsWith("style-theme-")) {
+      const operatorList = await (await pdf.getPage(1)).getOperatorList();
+      const colorOperators = operatorList.fnArray.flatMap((fn, index) => fn === OPS.setFillRGBColor ? [operatorList.argsArray[index]] : []);
+      measurements.pdfColorOperators = colorOperators;
+      const expectedHeadingColor = {
+        default: "#20211e", technical: "#243747", academic: "#302d29", minimal: "#292c29",
+      }[item.name.slice("style-theme-".length)];
+      assert.ok(colorOperators.some((color) => color.includes(expectedHeadingColor)), `${item.name}: expected heading theme color is present in PDF drawing operations`);
+    }
+    if (item.headingBorderTheme) {
+      const borderColor = PDF_THEME_TOKENS[item.headingBorderTheme].headingBorderColor;
+      const operations = await (await pdf.getPage(1)).getOperatorList();
+      let currentColor = "";
+      let currentWidth = 0;
+      const matchingRules = [];
+      for (let index = 0; index < operations.fnArray.length; index += 1) {
+        const operation = operations.fnArray[index];
+        if (operation === OPS.setStrokeRGBColor) currentColor = operations.argsArray[index][0];
+        if (operation === OPS.setLineWidth) currentWidth = operations.argsArray[index][0];
+        if (operation !== OPS.constructPath) continue;
+        const [pathType, , rawBounds] = operations.argsArray[index];
+        if (pathType !== 20 || !rawBounds) continue;
+        const bounds = [rawBounds[0], rawBounds[1], rawBounds[2], rawBounds[3]];
+        const width = bounds[2] - bounds[0];
+        const height = bounds[3] - bounds[1];
+        if (currentColor === borderColor && Math.abs(height) < 2 && width > documentStyleContentWidth(pageViews[0]) - 4) {
+          matchingRules.push({ width, height, lineWidth: currentWidth, color: currentColor });
+        }
+      }
+      const expectedRules = item.headingBorderTheme === "academic" ? 2 : item.headingBorderTheme === "minimal" ? 0 : 1;
+      assert.equal(matchingRules.length, expectedRules, `${item.name}: actual vector border line count`);
+      if (matchingRules.length) assert.ok(matchingRules.every(({ lineWidth }) => lineWidth <= 1), `${item.name}: border stroke remains close to the CSS pixel thickness`);
+      measurements.headingBorderVectorRules = matchingRules;
+    }
     if (item.name === "security") {
       const actualUrls = annotations.map((annotation) => annotation.url).filter(Boolean);
       assert.deepEqual([...new Set(actualUrls)].sort(), ["http://example.com/", "https://example.com/"]);
@@ -375,6 +796,50 @@ try {
     }
     const textFile = spawnSync("pdftotext", ["-enc", "UTF-8", file, "-"], { encoding: "utf8" });
     assert.equal(textFile.status, 0, `${item.name}: pdftotext failed: ${textFile.stderr}`);
+    if (item.expectedNormalizedTextIncludes) {
+      assert.ok(textFile.stdout.replace(/\s/g, "").includes(item.expectedNormalizedTextIncludes), `${item.name}: wrapped extraction must retain every identifier character`);
+    }
+    if (item.expectedHyphenatedTokenOccurrences) {
+      const { token, minimum } = item.expectedHyphenatedTokenOccurrences;
+      const exactOccurrences = textFile.stdout.replace(/\s/g, "").split(token).length - 1;
+      assert.ok(exactOccurrences >= minimum, `${item.name}: inline, code, table, nested quote, header and footer token copies remain extractable (found ${exactOccurrences})`);
+      measurements.hyphenatedTokenOccurrences = { tokenLength: token.length, exactOccurrences, minimum };
+    }
+    if (item.coverTextInsetMm) {
+      const page = await pdf.getPage(1);
+      const [left, bottom, right, top] = page.view;
+      const insetPt = item.coverTextInsetMm * 72 / 25.4;
+      const coverItems = (await page.getTextContent()).items.filter((entry) => "str" in entry && entry.str.trim());
+      for (const entry of coverItems) {
+        assert.ok(entry.transform[4] >= left + insetPt - 2, `${item.name}: cover text stays inside left inset`);
+        assert.ok(entry.transform[4] + entry.width <= right - insetPt + 2, `${item.name}: cover text stays inside right inset`);
+        assert.ok(entry.transform[5] >= bottom + insetPt - 2, `${item.name}: cover text stays inside bottom inset`);
+        assert.ok(entry.transform[5] + entry.height <= top - insetPt + 2, `${item.name}: cover text stays inside top inset`);
+      }
+      measurements.coverTextInsetPt = insetPt;
+    }
+    if (item.verifyTextBounds) {
+      const maxRight = pageViews[0][2] - 56.7;
+      const bounds = [];
+      for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+        const content = await (await pdf.getPage(pageNumber)).getTextContent();
+        for (const textItem of content.items) {
+          if (!("str" in textItem) || !textItem.str.trim()) continue;
+          const right = textItem.transform[4] + textItem.width;
+          assert.ok(right <= maxRight + 3, `${item.name}: text exceeds printable right edge (${right} > ${maxRight})`);
+          bounds.push({ text: textItem.str, left: textItem.transform[4], right });
+        }
+      }
+      measurements.printableTextBounds = { maxRight, maxMeasuredRight: Math.max(...bounds.map(({ right }) => right)) };
+    }
+    if (item.expectedLineCount) {
+      for (let line = 1; line <= item.expectedLineCount; line += 1) {
+        const token = item.name.includes("near-page") ? `NEAR-LINE-${String(line).padStart(3, "0")}` : `CODE-LINE-${String(line).padStart(3, "0")}`;
+        const matches = textFile.stdout.match(new RegExp(token, "g")) ?? [];
+        assert.equal(matches.length, 1, `${item.name}: ${token} must be extracted exactly once`);
+      }
+      measurements.extractedSourceLineCount = item.expectedLineCount;
+    }
     if (item.expectedTextSequence) assert.ok(textFile.stdout.includes(item.expectedTextSequence), `${item.name}: fallback inserted whitespace or changed text order`);
     if (item.extractionSamples) {
       for (const sample of item.extractionSamples) {
@@ -407,7 +872,8 @@ try {
       assert.ok(textFile.stdout.includes("a\u0308\u0304".normalize("NFC")), "stacked marks remain extractable after the font shaper's canonical composition");
     }
     if (item.name === "unicode-monospace") {
-      assert.ok(textFile.stdout.includes('next = "é"'), "pdfmake/fontkit currently canonical-composes NFD inside code during PDF shaping; source Markdown is not changed");
+      const extractedCode = textFile.stdout.replace(/\s/g, "");
+      assert.ok(extractedCode.includes('next="é"') || extractedCode.includes('next="e\u0301"'), "code extraction preserves a canonically equivalent NFD/NFC value; source Markdown and fidelity diagnostics remain unchanged");
     }
     if (item.name.startsWith("font-family-")) {
       for (const expected of ["acción", "niño", "pingüino"]) assert.ok(textFile.stdout.includes(expected), `${item.name}: pdftotext omitted ${expected}`);
@@ -428,6 +894,7 @@ try {
       fonts: fonts.stdout,
       annotations: annotations.map(({ subtype, url }) => ({ subtype, url })),
       diagnostics: result.diagnostics,
+      measurements,
       fontResolution: {
         embeddedFonts: fontNames,
         expectedFallbackFamilies: item.expectedFallbackFamilies ?? [],
@@ -443,6 +910,59 @@ try {
     report.lineHeightMeasurements["line-height-loose"] > report.lineHeightMeasurements["line-height-compact"] * 1.3,
     "the selected line height must change actual PDF line spacing",
   );
+  assert.ok(report.themeParagraphSpacingMeasurements.technical < report.themeParagraphSpacingMeasurements.default, "Technical theme's tighter paragraph spacing changes actual baselines");
+  assert.ok(report.themeParagraphSpacingMeasurements.academic > report.themeParagraphSpacingMeasurements.default, "Academic theme's roomier paragraph spacing changes actual baselines");
+  const sizeMeasurements = report.fontSizeHeadingHeights;
+  for (const size of [10, 11, 12, 14, 16]) {
+    assert.ok(Math.abs(sizeMeasurements[size] / sizeMeasurements[9] - size / 9) < 0.02, `heading height must scale with the selected ${size}pt base font size`);
+  }
+
+  const comparisonDirectory = path.join(out, "comparisons");
+  await mkdir(comparisonDirectory, { recursive: true });
+  const visualSamples = [
+    ...["default", "technical", "academic", "minimal"].map((theme) => `style-theme-${theme}`),
+    ...["default", "technical", "academic", "minimal"].map((theme) => `block-style-theme-${theme}`),
+    ...["default", "technical", "academic", "minimal"].map((theme) => `block-style-h2-border-${theme}`),
+    "style-heading-hierarchy",
+    ...["default", "technical", "academic", "minimal"].map((theme) => `style-paragraph-spacing-${theme}`),
+    ...["left", "center", "right", "justify"].map((alignment) => `style-alignment-${alignment}`),
+    "style-hyperlink-fallback",
+    "block-style-long-blockquote",
+    "block-style-code-near-page-limit",
+    "block-style-code-multipage",
+    "block-style-code-long-identifiers",
+    "block-style-wide-table-eight-columns",
+    "block-style-table-long-identifier",
+    "block-style-table-multipage",
+    "block-style-long-table-row",
+    "block-style-long-line-list-and-tasks",
+    "block-style-horizontal-rule-only",
+  ];
+  for (const name of visualSamples) {
+    const lastPage = report.documents[name].pages;
+    const pagesToRender = lastPage > 1 ? [1, lastPage] : [1];
+    for (const pageNumber of pagesToRender) {
+      const imagePath = path.join(comparisonDirectory, `${name}-page-${pageNumber}`);
+      const raster = spawnSync("pdftoppm", ["-f", String(pageNumber), "-l", String(pageNumber), "-png", "-singlefile", path.join(out, `${name}.pdf`), imagePath], { encoding: "utf8" });
+      assert.equal(raster.status, 0, `${name} page ${pageNumber}: Poppler page raster failed: ${raster.stderr}`);
+    }
+  }
+  await writeFile(path.join(out, "style-token-inventory.json"), JSON.stringify({
+    source: "src/styles/document/base.css",
+    strategy: "Typed native-PDF theme mapping plus unit tests that compare CSS custom properties with the mapping.",
+    cssRootFontSizeReferencePx: 16,
+    unitConversions: { pointsPerInch: 72, millimetersPerInch: 25.4, cssPixelsPerInch: 96, remReference: "16px root computed size measured in Chromium; rem does not follow the selected document font size." },
+    themes: PDF_THEME_TOKENS,
+    headingCss: { h1: "2.133333em", h2: "1.466667em", h3: "1.2em", h4: "1.066667em", h5: "inherited size and weight after Tailwind preflight reset", h6: "inherited size and weight after Tailwind preflight reset", lineHeight: "1.25 for H1-H4" },
+    deferred: ["exact browser-identical pagination", "orphan/widow control", "rounded corners", "inline-code border and padding"],
+  }, null, 2));
+  await writeFile(path.join(out, "style-acceptance-report.json"), JSON.stringify({
+    generatedStyleCases: visualSamples,
+    measurements: Object.fromEntries(visualSamples.map((name) => [name, report.documents[name]?.measurements ?? {}])),
+    geometryCases: ["style-asymmetric-margins", "style-letter-landscape"],
+    lineHeightMeasurements: report.lineHeightMeasurements,
+    renderer: "Chromium browser harness using the semantic model, production PDF adapter, font resolver, and pdfmake.",
+  }, null, 2));
 
   const comparisonFile = path.join(out, "font-family-comparison.pdf");
   const merge = spawnSync("python3", ["-c", "import sys; from pypdf import PdfWriter; w=PdfWriter(); [w.append(p) for p in sys.argv[2:]]; w.write(sys.argv[1])", comparisonFile, ...familyCases.map(({ name }) => path.join(out, `${name}.pdf`))], { encoding: "utf8" });
@@ -465,7 +985,10 @@ try {
 
   const precomposedProbeText = "café";
   const decomposedProbeText = "cafe\u0301";
-  const actualTextProbe = spawnSync("node", ["scripts/probe-pdfkit-actualtext.mjs"], { encoding: "utf8" });
+  const actualTextProbe = spawnSync("node", ["scripts/probe-pdfkit-actualtext.mjs"], {
+    encoding: "utf8",
+    env: { ...process.env, PDF_ACCEPTANCE_OUTPUT_DIR: "artifacts/m7.4" },
+  });
   assert.equal(actualTextProbe.status, 0, `${actualTextProbe.stderr}${actualTextProbe.stdout}`);
   const actualTextPath = path.join(out, "pdfkit-actualtext-nfd-probe.pdf");
   const actualTextBytes = await readFile(actualTextPath);

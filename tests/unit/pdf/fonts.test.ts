@@ -146,7 +146,9 @@ describe("native PDF font registry and resolution", () => {
     expect(paragraph.text).toContainEqual(expect.objectContaining({ text: "italic", font: "LiberationSerif", italics: true }));
     expect(paragraph.text).toContainEqual(expect.objectContaining({ text: "both", font: "LiberationSerif", bold: true, italics: true }));
     expect(paragraph.text).toContainEqual(expect.objectContaining({ text: "inlineCode", font: "LiberationMono" }));
-    expect(definition.content[2]).toMatchObject({ font: "LiberationMono", text: [{ text: "  fencedCode", font: "LiberationMono" }] });
+    expect(definition.content[2]).toMatchObject({
+      table: { body: [[{ font: "LiberationMono", text: [{ text: "  fencedCode", font: "LiberationMono" }] }]] },
+    });
     expect(diagnostics.some(({ message }) => message.includes("Selected Georgia is approximated with embedded Liberation Serif."))).toBe(true);
     expect(model.settings).toEqual(originalSettings);
   });

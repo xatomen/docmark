@@ -38,14 +38,21 @@ window.generatePdf = async (source, options = {}) => {
  const model = createDocumentModel(source);
  if (options.landscape) { model.settings.pageSize='letter'; model.settings.orientation='landscape'; }
  if (options.settings) {
+  if (options.settings.theme) model.settings.theme=options.settings.theme;
+  if (options.settings.pageSize) model.settings.pageSize=options.settings.pageSize;
+  if (options.settings.orientation) model.settings.orientation=options.settings.orientation;
   if (options.settings.margins) model.settings.margins={...model.settings.margins,...options.settings.margins};
   if (options.settings.typography) model.settings.typography={...model.settings.typography,...options.settings.typography};
+  if (options.settings.cover) model.settings.cover={...model.settings.cover,...options.settings.cover};
+  if (options.settings.header) model.settings.header={...model.settings.header,...options.settings.header};
+  if (options.settings.footer) model.settings.footer={...model.settings.footer,...options.settings.footer};
+  if (options.settings.pageNumbers) model.settings.pageNumbers={...model.settings.pageNumbers,...options.settings.pageNumbers};
  }
  if (options.links) model.blocks.push({type:'paragraph',children:options.links.map(({label,url})=>({type:'link',url,title:null,children:[{type:'text',value:label}],destination:/^[a-z][a-z0-9+.-]*:/i.test(url)||url.startsWith('//')?'external':url.startsWith('#')?'fragment':'relative',targetId:null}))});
- const plan=buildPdfDefinition(model).fontPlan;
+ let plan;
  let result;
- try { result=await generateNativePdf(model); }
- catch(error) { return {error:error instanceof Error?error.message:String(error),cause:error?.cause instanceof Error?error.cause.message:String(error?.cause??''),fonts:plan.fonts,assets:plan.assets.map(({fileName})=>fileName)}; }
+ try { plan=buildPdfDefinition(model).fontPlan; result=await generateNativePdf(model); }
+ catch(error) { return {error:error instanceof Error?error.message:String(error),cause:error?.cause instanceof Error?error.cause.message:String(error?.cause??''),fonts:plan?.fonts??{},assets:plan?.assets.map(({fileName})=>fileName)??[]}; }
  return { bytes:Array.from(new Uint8Array(await result.blob.arrayBuffer())), diagnostics:result.diagnostics };
 };
 </script>

@@ -2,7 +2,8 @@ import PDFDocument from "pdfkit";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-const output = path.join(process.cwd(), "artifacts/m7.3/pdfkit-actualtext-nfd-probe.pdf");
+const outputDirectory = process.env.PDF_ACCEPTANCE_OUTPUT_DIR ?? "artifacts/m7.3";
+const output = path.join(process.cwd(), outputDirectory, "pdfkit-actualtext-nfd-probe.pdf");
 const precomposed = "café";
 const decomposed = "cafe\u0301";
 await mkdir(path.dirname(output), { recursive: true });
